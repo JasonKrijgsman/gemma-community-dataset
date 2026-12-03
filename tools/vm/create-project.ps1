@@ -103,7 +103,10 @@ function Set-Quota([string]$QuotaId, [string]$Value, [string]$RegionName = '') {
     $body = @{ service = 'compute.googleapis.com'; quotaId = $QuotaId; quotaConfig = @{ preferredValue = $Value };
         justification = 'Community grader: lower limits on purpose (no GPUs, no external addresses).' }
     if ($RegionName) { $body.dimensions = @{ region = $RegionName } }
-    $url = "https://cloudquotas.googleapis.com/v1/projects/$Project/locations/global/quotaPreferences?quotaPreferenceId=$prefId"
+    # Google refuses a decrease of more than 10 percent, or below current usage, unless the request
+    # names these safety checks (a new project starts at thousands of CPUs and GPUs).
+    $url = "https://cloudquotas.googleapis.com/v1/projects/$Project/locations/global/quotaPreferences?quotaPreferenceId=$prefId" +
+           '&ignoreSafetyChecks=QUOTA_DECREASE_BELOW_USAGE&ignoreSafetyChecks=QUOTA_DECREASE_PERCENTAGE_TOO_HIGH'
     if ($script:CgDryRun) { Write-Host "  (dry run) POST $url  $($body | ConvertTo-Json -Compress -Depth 4)"; return }
     $tok = Invoke-CgNative $script:CgGcloud @('auth', 'print-access-token', '--quiet')
     if ($tok.Code -ne 0) { Stop-CgFail 'no access token from the owner login' }
@@ -113,7 +116,10 @@ function Set-Quota([string]$QuotaId, [string]$Value, [string]$RegionName = '') {
         Invoke-RestMethod -Method Post -Uri $url -Headers $headers -ContentType 'application/json' `
             -Body ($body | ConvertTo-Json -Depth 4) | Out-Null
     } catch {
-        if ("$_" -notmatch 'ALREADY_EXISTS|already exists') { throw }
+        $detail = if ($_.ErrorDetails) { $_.ErrorDetails.Message } else { "$_" }
+        if ($detail -notmatch 'ALREADY_EXISTS|already exists') {
+            Stop-CgFail ("quota $QuotaId $RegionName refused: " + $detail.Substring(0, [Math]::Min(500, $detail.Length)))
+        }
     } finally { $headers = $null }
 }
 
