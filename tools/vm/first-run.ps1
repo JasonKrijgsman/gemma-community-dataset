@@ -52,7 +52,7 @@ known swegemma 0.2.7 against 0.2.11 change on requests_7315, as on Kernreactor) 
 the Kernreactor regrade of 3 December 2026.
 #>
 param(
-    [string]$Project = 'gemma-community-grader',
+    [string]$Project = 'gemma-grader-jk-2026',
     [string]$Zone = 'europe-west4-a',
     [string]$ServiceAccount = '',
     [string]$RecordDir = (Join-Path $env:USERPROFILE '.gemma-gce\community-regrade'),

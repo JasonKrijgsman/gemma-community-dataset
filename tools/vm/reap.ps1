@@ -3,7 +3,7 @@
 The reaper: deletes every grading VM (label purpose=community-regrade) older than 2 hours.
 
 .DESCRIPTION
-    powershell -NoProfile -ExecutionPolicy Bypass -File tools\vm\reap.ps1 [-Project gemma-community-grader] [-MaxAgeMinutes 120] [-DryRun]
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools\vm\reap.ps1 [-Project gemma-grader-jk-2026] [-MaxAgeMinutes 120] [-DryRun]
 
 Google already deletes each grading VM after 2 hours (max-run-duration with DELETE); this is the
 second line, for a VM that lost its lifetime setting or a batch script that died. It costs nothing
@@ -11,7 +11,7 @@ and starts nothing. It runs as the narrow service account unless -UseOwnerLogin 
 run-batch.ps1 calls the same code before and after every batch.
 #>
 param(
-    [string]$Project = 'gemma-community-grader',
+    [string]$Project = 'gemma-grader-jk-2026',
     [int]$MaxAgeMinutes = 120,
     [string]$ServiceAccount = '',
     [switch]$UseOwnerLogin,

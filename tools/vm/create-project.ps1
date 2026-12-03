@@ -11,7 +11,7 @@ a DNS policy, a budget, a service account and a role. VMs, disks and images cost
 script makes none of them. A run that stopped half way can run again: each step checks first.
 
 What it sets up, in order:
- 1. Project gemma-community-grader, linked to your billing account (pass -BillingAccount, or the
+ 1. Project gemma-grader-jk-2026, linked to your billing account (pass -BillingAccount, or the
     script uses your only open billing account and stops if there is more than one).
  2. APIs: Compute Engine, Cloud DNS, IAM, Cloud Quotas, Billing Budgets, Cloud Storage.
  3. Quotas lowered: GPUs 0, CPUs 24 (three graders at once), in-use external IP addresses 0 in
@@ -47,7 +47,7 @@ identity provider this PC does not have. Revoke the owner session with `gcloud a
 the PC is ever lost.
 #>
 param(
-    [string]$Project = 'gemma-community-grader',
+    [string]$Project = 'gemma-grader-jk-2026',
     [string]$BillingAccount = '',
     [string]$Region = 'europe-west4',
     [string]$Owner = '',
@@ -138,12 +138,36 @@ try {
         if ($answer -cne 'yes') { Stop-CgFail 'stopped: you did not type yes; nothing was created' }
     }
 
-    Invoke-Step "1a project $Project" { (Invoke-ProjectGcloud @('projects', 'describe', $Project, '--format=value(lifecycleState)')).Text -match 'ACTIVE' } {
-        $r = Invoke-CgNative $script:CgGcloud @('projects', 'create', $Project, '--name=Community grader', '--quiet') -Paid
-        Must $r 'project create'
+    # Case-sensitive and exit-code checked: an error text such as "...the active account..." once
+    # passed a case-insensitive -match 'ACTIVE' and skipped the create (3 Dec 2026).
+    $projectActive = {
+        $d = Invoke-ProjectGcloud @('projects', 'describe', $Project, '--format=value(lifecycleState)')
+        ($d.Code -eq 0) -and ($d.Text.Trim() -ceq 'ACTIVE')
     }
-    Invoke-Step '1b billing link' { (Invoke-ProjectGcloud @('billing', 'projects', 'describe', $Project, '--format=value(billingAccountName)')).Text -match $BillingAccount } {
-        Must (Invoke-CgNative $script:CgGcloud @('billing', 'projects', 'link', $Project, "--billing-account=$BillingAccount", '--quiet') -Paid) 'billing link'
+    Invoke-Step "1a project $Project" $projectActive {
+        $r = Invoke-CgNative $script:CgGcloud @('projects', 'create', $Project, '--name=Community grader', '--quiet') -Paid
+        if ($r.Code -ne 0) {
+            Stop-CgFail ("project create failed. If the name is taken by someone else, run again with " +
+                         "-Project <another-unique-id>. gcloud said: $($r.Text)")
+        }
+        if (-not $script:CgDryRun) {
+            $ok = $false
+            foreach ($i in 1..12) { if (& $projectActive) { $ok = $true; break }; Start-Sleep -Seconds 5 }
+            if (-not $ok) { Stop-CgFail "project $Project was not reported ACTIVE within 60 seconds" }
+        }
+    }
+    Invoke-Step '1b billing link' {
+        $d = Invoke-ProjectGcloud @('billing', 'projects', 'describe', $Project, '--format=value(billingAccountName)')
+        ($d.Code -eq 0) -and ($d.Text -cmatch [regex]::Escape($BillingAccount))
+    } {
+        # A brand-new project can take a little while to become visible to the billing API.
+        $r = $null
+        foreach ($i in 1..6) {
+            $r = Invoke-CgNative $script:CgGcloud @('billing', 'projects', 'link', $Project, "--billing-account=$BillingAccount", '--quiet') -Paid
+            if ($r.Code -eq 0) { break }
+            Start-Sleep -Seconds 10
+        }
+        Must $r 'billing link'
     }
     Invoke-Step '2 APIs' { $false } {
         Must (Invoke-ProjectGcloud @('services', 'enable', 'compute.googleapis.com', 'dns.googleapis.com', 'iam.googleapis.com',
@@ -161,8 +185,9 @@ try {
     }
 
     Invoke-Step "4 budget EUR $BudgetEuros a month with alerts" {
-        (Invoke-CgNative $script:CgGcloud @('billing', 'budgets', 'list', "--billing-account=$BillingAccount",
-            '--format=value(displayName)', "--billing-project=$Project", '--quiet')).Text -match 'community-grader'
+        $b = Invoke-CgNative $script:CgGcloud @('billing', 'budgets', 'list', "--billing-account=$BillingAccount",
+            '--format=value(displayName)', "--billing-project=$Project", '--quiet')
+        ($b.Code -eq 0) -and (@($b.Text -split "`n" | Where-Object { $_.Trim() -ceq 'community-grader' }).Count -gt 0)
     } {
         Must (Invoke-CgNative $script:CgGcloud @('billing', 'budgets', 'create', "--billing-account=$BillingAccount",
             '--display-name=community-grader', "--budget-amount=$BudgetEuros.00EUR", "--filter-projects=projects/$Project",
@@ -179,12 +204,16 @@ try {
     }
     Invoke-Step '5c no route to the internet' {
         if ($script:CgDryRun) { return $false }
-        $routes = (Invoke-ProjectGcloud @('compute', 'routes', 'list', "--filter=network~/$Network`$ AND destRange=0.0.0.0/0", '--format=value(name)')).Text
-        -not ($routes -split "`n" | Where-Object { $_ -match '\S' })
+        $rl = Invoke-ProjectGcloud @('compute', 'routes', 'list', "--filter=network~/$Network`$ AND destRange=0.0.0.0/0", '--format=value(name)')
+        if ($rl.Code -ne 0) { Stop-CgFail "could not list routes: $($rl.Text)" }
+        -not ($rl.Text -split "`n" | Where-Object { $_ -match '\S' })
     } {
         $names = @()
         if (-not $script:CgDryRun) {
-            $names = @((Invoke-ProjectGcloud @('compute', 'routes', 'list', "--filter=network~/$Network`$ AND destRange=0.0.0.0/0", '--format=value(name)')).Text -split "`n" | Where-Object { $_ -match '\S' })
+            $rl = Invoke-ProjectGcloud @('compute', 'routes', 'list', "--filter=network~/$Network`$ AND destRange=0.0.0.0/0", '--format=value(name)')
+            if ($rl.Code -ne 0) { Stop-CgFail "could not list routes: $($rl.Text)" }
+            # Route names are lower-case letters, digits and dashes; anything else is not a route name.
+            $names = @($rl.Text -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -cmatch '^[a-z][a-z0-9-]{0,62}$' })
         }
         foreach ($n in $names) { Must (Invoke-ProjectGcloud @('compute', 'routes', 'delete', $n.Trim()) -Paid) "route delete $n" }
     }

@@ -68,7 +68,7 @@ MAX_FAILURES = 2                    # a contributor whose batches failed this of
 VM_HARD_MINUTES = 120               # Google deletes every grading VM after 2 hours (max-run-duration)
 VM_PLAN_MINUTES = 110               # home stops waiting and deletes the VM before that
 DEFAULTS = {
-    "enabled": False, "project": "gemma-community-grader", "zone": "europe-west4-a",
+    "enabled": False, "project": "gemma-grader-jk-2026", "zone": "europe-west4-a",
     "image_family": "community-grader", "image": None, "machine_type": "e2-standard-8", "boot_disk_gb": 60,
     "network": "community-grader", "subnet": "community-grader-ew4", "service_account": None,
     "eur_per_hour": 0.32, "euro_cap_per_run": 15.0, "min_contributors": 5, "max_days": 7.0, "jobs": 4,

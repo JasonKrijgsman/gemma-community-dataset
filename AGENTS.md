@@ -101,7 +101,7 @@ Reviews and their fix plan: `docs/review-2026-12-03.md`.
   300 reference fixes of his tasks); the rest keep their recorded grade (`docs/operations.md`).
 - Strangers' code never runs on Kernreactor. Their competition-task attempts are graded by
   `cloudgrade.py` (pipeline step `grade-cloud`) on throwaway VMs in the separate project
-  `gemma-community-grader`: input in instance metadata, results in guest attributes, no network
+  `gemma-grader-jk-2026`: input in instance metadata, results in guest attributes, no network
   path, gVisor as Docker's default runtime, one contributor per VM, a 2-hour DELETE lifetime.
   Results carry only item indexes and fixed reason codes; anything else is rejected whole. Status
   3 Dec 2026: built and tested offline; Jason still has to approve and create the project

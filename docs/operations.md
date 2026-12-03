@@ -224,7 +224,7 @@ tests that probe the network or the host):
 ## Cloud grading
 
 **What it is.** Other contributors' attempts on competition tasks are graded on throwaway
-virtual machines (VMs) in a separate Google Cloud project, `gemma-community-grader`. Each VM
+virtual machines (VMs) in a separate Google Cloud project, `gemma-grader-jk-2026`. Each VM
 grades one contributor and is deleted afterwards. There is no network path between this PC and
 a VM. In this version only competition tasks are graded in the cloud. Contributors' own tasks
 need their snapshots, which a later version will bring; those attempts stay ungraded until then.
@@ -300,7 +300,7 @@ need their snapshots, which a later version will bring; those attempts stay ungr
 2. Delete any grading VM that still runs:
    `powershell -File tools\vm\reap.ps1 -MaxAgeMinutes 0`.
 3. To stop the image storage cost too, delete the image:
-   `gcloud compute images delete community-grader-DATE --project=gemma-community-grader`.
+   `gcloud compute images delete community-grader-DATE --project=gemma-grader-jk-2026`.
 
 **A batch looks wrong.**
 
