@@ -4,8 +4,15 @@
     python pipeline.py daily [--dry-run] [--root A:\\gemma-community-dataset] [--workers 8]
 
 Runs, in order, each as its own step: discover, fetch, ingest, regrade-queue, regrade,
-regrade-import, report, recognition, export. collect.py, recognition.py and tools/regrade.py
-do the work; this file only orders them, skips work already done and keeps a log.
+regrade-import, grade-cloud, report, recognition, export. collect.py, recognition.py,
+tools/regrade.py and cloudgrade.py do the work; this file only orders them, skips work already
+done and keeps a log.
+
+Strangers' code never runs on this PC. regrade grades only the curator's own sample in WSL.
+grade-cloud grades strangers' competition-task attempts on throwaway VMs in the dedicated Google
+Cloud project, only when ROOT/cloud-grading.json says "enabled": true, at most weekly (or when 5
+new contributors wait) and within its euro cap. Log lines and the summary name contributions by
+short hashes and fixed reason codes, never by contributed text.
 
 Layout under --root: inbox/ (downloads), store/ (the index), reports/ (one private folder per
 contributor), recognition/<date>/ (cards, badges and lists), release/<date>/ (the release
@@ -43,11 +50,14 @@ import time
 from pathlib import Path, PureWindowsPath
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import cloudgrade  # noqa: E402  (the grade-cloud step; short tags for log lines)
+
 DEFAULT_ROOT = r"A:\gemma-community-dataset"
 DISTRO = "Ubuntu-24.04"
 WSL_KAGGLE = "/root/gemma-agent/venv/bin/kaggle"
 COMPETITION_TASKS = "/root/gemma-agent/data/gemma-4-developer-agent"
-STEPS = ("discover", "fetch", "ingest", "regrade-queue", "regrade", "regrade-import", "report",
+STEPS = ("discover", "fetch", "ingest", "regrade-queue", "regrade", "regrade-import", "grade-cloud", "report",
          "recognition", "export")
 STYLES = ("tiles", "night", "hero")
 TOKEN_VARS = ("KAGGLE_API_TOKEN", "KAGGLE_KEY", "HF_TOKEN")
@@ -240,6 +250,8 @@ class Run:
             "regrade": f"tools/regrade.py in WSL {DISTRO}, {self.args.workers} workers, results appended to "
                        f"{r / 'store' / 'regrade-results.jsonl'}; skipped when the queue is empty",
             "regrade-import": "collect.py regrade-import store/regrade-results.jsonl",
+            "grade-cloud": "cloudgrade.py: strangers' competition-task attempts on throwaway cloud VMs, only when "
+                           "cloud-grading.json enables it, weekly or at 5 waiting contributors, within the euro cap",
             "report": f"collect.py report --out {r / 'reports'}",
             "recognition": f"recognition.py plus all three card styles and badges (SVG and PNG) into "
                            f"{r / 'recognition' / self.date}; skipped when the store did not change",
@@ -284,14 +296,20 @@ class Run:
             args += ["--min-free-gb", str(self.args.min_free_gb)]
         out = self.collect(*args, kaggle=True)
         # A refused download (too big, too packed, no room) keeps its previous copy and does not
-        # stop the run; the reasons go in the summary and the verdict line.
-        refused = [ln.split("refused:", 1)[1].strip() for ln in out.splitlines() if ln.startswith("  refused:")]
+        # stop the run. The summary gets "dataset TAG: CODE" per refusal (inbox/refused.jsonl maps
+        # the tag to the dataset); the verdict line gets the count only.
+        refused = [ln.split("refused:", 1)[1].split(";", 1)[0].strip() for ln in out.splitlines()
+                   if ln.startswith("  refused:")]
         if refused:
             self.summary["refused_downloads"] = refused
-        failed = [ln.split("failed:", 1)[1].strip() for ln in out.splitlines() if ln.startswith("  failed:")]
+        failed = [ln.split("failed:", 1)[1].split(";", 1)[0].strip() for ln in out.splitlines()
+                  if ln.startswith("  failed:")]
         if failed:
             raise StepFailed("download failed for " + ", ".join(failed))
-        return f"ran: {len(refused)} refused: " + " | ".join(refused) if refused else "ran"
+        if refused:
+            return (f"ran: {len(refused)} refused: " + " | ".join(refused) +
+                    " (inbox/refused.jsonl has the datasets; --allow-large OWNER/SLUG lifts the size cap)")
+        return "ran"
 
     def step_ingest(self):
         inbox = self.root / "inbox"
@@ -305,22 +323,42 @@ class Run:
                 todo.append(folder)
         if not todo:
             return "skipped: nothing new since the last ingest"
-        out = self.collect("ingest", *[str(f) for f in todo])
+        # Folder names hold owners and slugs: they go in a file, never on the logged command line.
+        listing = self.state / "ingest-dirs.txt"
+        self.state.mkdir(parents=True, exist_ok=True)
+        listing.write_text("".join(str(f) + "\n" for f in todo), encoding="utf-8")
+        out = self.collect("ingest", "--dirs-file", str(listing))
         rejected = [ln for ln in out.splitlines() if ln.startswith("REJECTED")]
         for f in todo:
-            if not any(str(f) in ln or f.name in ln for ln in rejected):
+            if not any(f"bucket {cloudgrade.short_tag(f.name)}:" in ln for ln in rejected):
                 seen[f.name] = stamps[f.name]
         write_json(self.state / "ingested.json", seen)
         return f"ran: {len(todo)} folder(s), {len(rejected)} rejected (see log)"
 
     def step_regrade_queue(self):
-        self.collect("regrade-queue", "--out", str(self.root / "store" / "regrade-queue.jsonl"))
+        self.collect("regrade-queue", "--out", str(self.root / "store" / "regrade-queue.jsonl"),
+                     "--curator", self.args.curator)
         return "ran"
+
+    def curator_task_files(self):
+        """tasks.jsonl files of the curator's own ingested buckets (review A4: never the whole inbox)."""
+        db = self.root / "store" / "master.sqlite"
+        if not db.is_file():
+            return []
+        con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            rows = con.execute("SELECT DISTINCT t.row_path FROM tasks t JOIN contributions c ON c.key=t.contribution "
+                               "WHERE c.owner=? ORDER BY t.row_path", (self.args.curator,)).fetchall()
+        except sqlite3.Error:
+            rows = []
+        finally:
+            con.close()
+        return [r[0] for r in rows if r[0]]
 
     def regrade_command(self, queue: Path, out: Path):
         custom = os.environ.get("PIPELINE_REGRADE_CMD")
-        tasks = [wsl_path(self.root / "inbox", self.root, self.wsl_root)]
-        if self.wsl_root:
+        tasks = [wsl_path(p, self.root, self.wsl_root) for p in self.curator_task_files()]
+        if self.wsl_root or not tasks:
             tasks.append(COMPETITION_TASKS)
         tail = ["--queue", wsl_path(queue, self.root, self.wsl_root),
                 "--out", wsl_path(out, self.root, self.wsl_root), "--jobs", str(self.args.workers)]
@@ -373,6 +411,11 @@ class Run:
             return "skipped: no results file"
         self.collect("regrade-import", str(out))
         return "ran"
+
+    def step_grade_cloud(self):
+        """Strangers' competition-task attempts on throwaway cloud VMs. Off without the curator's
+        cloud-grading.json (fail closed); the batch script itself refuses a plan above the cap."""
+        return cloudgrade.pipeline_step(self.root, lambda cmd: self.run_cmd(cmd), log=self.log)
 
     def step_report(self):
         args = ["report", "--out", str(self.root / "reports")]
@@ -441,11 +484,11 @@ class Run:
         if self.args.no_png:
             return n
         missing = [(s, k) for s, k in items if not s.with_suffix(".png").exists()]
-        chrome = R.find_chrome()
-        if missing and not chrome:
-            raise StepFailed("headless Chrome not found for the PNG copies (set CHROME_PATH)")
+        problem = R.png_problem() if missing else None  # resvg only (GEMMA_RESVG); never Chrome
+        if problem:
+            raise StepFailed(f"no PNG copies: {problem}")
         if missing:
-            R.write_pngs(missing, chrome)
+            R.write_pngs(missing, R.find_resvg())
         still = [str(s.with_suffix(".png").name) for s, _ in items if not s.with_suffix(".png").exists()]
         if still:
             raise StepFailed(f"{len(still)} PNG copies failed, first {still[0]}")
@@ -534,6 +577,7 @@ def main(argv=None) -> int:
     d.add_argument("--min-free-gb", type=float, help="free space fetch keeps on the drive (default collect.py's 60)")
     d.add_argument("--no-png", action="store_true", help="SVG only (tests)")
     d.add_argument("--python", help="interpreter for collect.py and recognition.py (default this one)")
+    d.add_argument("--curator", default="jasonkrijgsman", help="the only owner whose attempts are graded on this PC")
     a = ap.parse_args(argv)
     if not 1 <= a.workers <= 8:
         ap.error("--workers must be 1 to 8")

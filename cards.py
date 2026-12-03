@@ -21,12 +21,14 @@ A preview card uses the contributor's own grades only. It shows no field numbers
 and no hardest fix, and its header carries the label "Preview: before official regrading".
 preview_stats(rows, contributor) makes its stats from pack.py's attempt records, and
 write_preview(folder, rows, contributor) writes card-tiles.svg, card-night.svg and card-hero.svg
-(plus PNG copies when headless Chrome is found).
+(plus PNG copies: with resvg when one is given, installed or on PATH, else with headless Chrome).
+run_resvg draws the curator's PNG copies; it has no script engine and loads nothing but fonts.
 
 What the layout promises:
 - A zero or missing stat gets no tile. The other tiles reflow, so no gap is left behind.
 - Nothing is ranked. Stats describe the contributor's own runs; the field appears only as dots.
-- All text is cleaned of control characters and e-mail addresses, then escaped for XML.
+- All text is cleaned of control characters and e-mail addresses, cut to 120 characters, then
+  escaped for XML text and attributes alike (esc).
 - Long names and team names shrink first, then wrap onto a second line, then end in an ellipsis.
   Widths are measured with Manrope's own advance widths and checked against a plain per-letter
   estimate that also covers the system fallback font, whichever is wider.
@@ -49,9 +51,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from xml.sax.saxutils import escape as _xml_escape
 
 W, H = 1200, 630
 STYLES = ("tiles", "night", "hero")
@@ -66,8 +69,13 @@ FONT_STACK = "Manrope, 'Segoe UI', -apple-system, 'Helvetica Neue', Helvetica, A
 STATES = ("untried", "tried", "fixed", "rare")
 
 EMAIL_RE = re.compile(r"[^\s@<>()\[\]{},;:\"']+@[^\s@<>()\[\]{},;:\"']+")
-_BAD_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069"
-                        "\ud800-\udfff\ufffe\uffff]")
+_BAD_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069"
+                        "\ufeff\ud800-\udfff\ufffe\uffff]")
+MAX_TEXT = 120  # longest contributed string (name, team, model) a card, badge or page keeps
+# Characters XML 1.0 cannot hold at all; esc() drops them so every SVG still parses.
+_XML_INVALID = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+_MARKUP = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}
+_MARKUP_RE = re.compile("[&<>\"']")
 
 
 # ----------------------------------------------------------------------------- colour
@@ -608,16 +616,22 @@ def fit_text(text, max_w, max_size, min_size, wrap_min=None, max_lines=2, weight
 
 # ----------------------------------------------------------------------------- text and data
 
-def clean(text):
-    """Printable single-line text: no control or direction characters, no e-mail addresses."""
+def clean(text, limit=MAX_TEXT):
+    """Printable single-line text: no control or direction characters, no e-mail addresses, at
+    most limit characters (None: no limit)."""
     s = "" if text is None else str(text)
     s = _BAD_CHARS.sub("", s)
     s = EMAIL_RE.sub("", s)
-    return re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:limit].rstrip() if limit and len(s) > limit else s
 
 
 def esc(text):
-    return _xml_escape(text, {'"': "&quot;", "'": "&apos;"})
+    """The one escape for every string that enters SVG or HTML in this repository (recognition.py
+    uses it too). The result is safe as element text and as an attribute value in either quote:
+    & < > " and ' become entities, and characters XML cannot hold are dropped."""
+    s = _XML_INVALID.sub("", "" if text is None else str(text))
+    return _MARKUP_RE.sub(lambda m: _MARKUP[m.group()], s)
 
 
 def num(n):
@@ -1463,28 +1477,253 @@ def find_chrome():
     return None
 
 
+# Chrome draws contributed text, so every launch treats the page as hostile (recognition.py and
+# pipeline.py draw through run_chrome too): a fresh profile that is deleted afterwards, every
+# connection sent to a closed local port so that script and image fetches go nowhere, no
+# extensions, sync or background traffic, the sandbox left on, and an environment built from
+# scratch that holds no token. (Turning script off with --blink-settings also stops headless
+# Chrome from writing the screenshot, so the escaping and the dead proxy carry that part.)
+CHROME_FLAGS = ("--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
+                "--no-default-browser-check", "--disable-extensions", "--disable-sync",
+                "--disable-background-networking", "--disable-component-update", "--disable-default-apps",
+                "--disable-domain-reliability", "--no-pings",
+                "--proxy-server=http://127.0.0.1:9", "--proxy-bypass-list=<-loopback>")
+# The only variables Chrome inherits. Home and temporary folders point into its throwaway folder.
+CHROME_ENV_KEEP = ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "PATH", "PATHEXT", "COMSPEC",
+                   "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+                   "FONTCONFIG_FILE", "FONTCONFIG_PATH")
+CHROME_ENV_HOME = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMPDIR", "TEMP", "TMP",
+                   "XDG_CONFIG_HOME", "XDG_CACHE_HOME")
+# A second fence: never pass a name like these, whatever the lists above say.
+SECRET_ENV = re.compile(r"^(KAGGLE|HF_|HUGGING_?FACE|GITHUB|GH_)|(TOKEN|SECRET|PASSWORD|PASSWD|"
+                        r"CREDENTIAL|_KEY|APIKEY|_AUTH|COOKIE|SESSION)", re.I)
+
+
+def chrome_env(home):
+    """A fresh environment for Chrome: only what it needs to start, nothing secret. home is the
+    throwaway folder that serves as its home and temporary folder."""
+    keep = set(CHROME_ENV_KEEP)
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep and not SECRET_ENV.search(k)}
+    env.update({k: str(home) for k in CHROME_ENV_HOME})
+    return env
+
+
+def chrome_command(chrome, src, png, width, height, profile, scale=1, extra=()):
+    """The command line for one locked-down headless Chrome screenshot."""
+    return ([str(chrome)] + list(CHROME_FLAGS) +
+            ["--user-data-dir=" + str(profile), "--force-device-scale-factor=%s" % scale,
+             "--window-size=%d,%d" % (width, height)] + list(extra) +
+            ["--screenshot=" + str(Path(png).resolve()), Path(src).resolve().as_uri()])
+
+
+def run_chrome(chrome, src, png, width, height, scale=1, extra=()):
+    """Draw src (an SVG or HTML file) into png with headless Chrome, locked down as described
+    above. True when Chrome exited cleanly; callers check the PNG itself."""
+    tmp = Path(tempfile.mkdtemp(prefix="cards-chrome-"))
+    try:
+        profile, home = tmp / "profile", tmp / "home"
+        profile.mkdir()
+        home.mkdir()
+        cmd = chrome_command(chrome, src, png, width, height, profile, scale, extra)
+        try:
+            res = subprocess.run(cmd, env=chrome_env(home), stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return res.returncode == 0
+    finally:
+        for _ in range(10):  # Chrome's helper processes may hold the profile for a moment
+            shutil.rmtree(tmp, ignore_errors=True)
+            if not tmp.exists():
+                break
+            time.sleep(0.3)
+
+
 def render_png(chrome, src, png, width, height, scale=1):
     """Draw an SVG or HTML file at width x height (times scale) with headless Chrome. True when
     the PNG exists afterwards."""
     png = Path(png).resolve()
-    tmp = tempfile.mkdtemp(prefix="cards-png-")
+    return run_chrome(chrome, src, png, width, height, scale) and png.is_file()
+
+
+# ----------------------------------------------------------------------------- resvg
+
+# resvg (https://github.com/linebender/resvg) draws SVG with no script engine at all, so a hostile
+# name has nothing to run. The curator's PNG copies use resvg only (recognition.py and pipeline.py,
+# no Chrome fallback). The preview pack.py draws prefers resvg when one is given or on PATH and
+# falls back to the locked-down Chrome above, since contributors may not have resvg.
+# Nothing is loaded but the fonts: safe_svg() first removes every element and attribute that
+# could load a file or a URL (image, feImage, script, foreignObject, any href that does not
+# point inside the document, url() to anything but #id or data:, @import), then resvg reads the
+# result from stdin with an empty resources folder and the same token-free environment as Chrome.
+# resvg ignores @font-face, so the Manrope font files are passed by path; with Manrope present,
+# system fonts stay off and the PNG is the same on every machine. The one exception: text with
+# letters Manrope lacks (Chinese, Japanese and the like) gets the system fonts as a fallback,
+# since resvg would draw boxes otherwise. resvg also ignores font-feature-settings, so figures
+# meant to be tabular come out proportional (a little narrower than measured, never wider).
+RESVG_VERSION = "0.50.0"  # docs/operations.md records its URL and SHA-256
+RESVG_ENV = "GEMMA_RESVG"
+FONTS_ENV = "GEMMA_FONTS"
+FONT_SUFFIXES = (".ttf", ".otf", ".ttc")
+_SVG_NS = "http://www.w3.org/2000/svg"
+_LOADERS = ("image", "feImage", "script", "foreignObject")  # removed with everything inside them
+_URL = re.compile(r"url\(\s*(['\"]?)(.*?)\1\s*\)", re.I | re.S)
+
+
+def default_resvg():
+    """Where the curator installs resvg (docs/operations.md)."""
+    return Path.home() / ".local" / "resvg" / RESVG_VERSION / ("resvg.exe" if os.name == "nt" else "resvg")
+
+
+def find_resvg(path=None, search_path=False):
+    """resvg, or None. path wins, then GEMMA_RESVG; either one names the only file tried (a path
+    that does not exist, such as "none", means no resvg). Without both: the installed default,
+    and with search_path also resvg on PATH."""
+    given = path or os.environ.get(RESVG_ENV)
+    if given:
+        return str(given) if Path(given).is_file() else None
+    if default_resvg().is_file():
+        return str(default_resvg())
+    return shutil.which("resvg") if search_path else None
+
+
+def default_fonts():
+    """The folder that holds manrope.ttf on the curator's PC (Visual Future's site fonts)."""
+    return Path.home() / "CodingProjects" / "Visual Future" / "website" / "public" / "fonts"
+
+
+def fonts_folder(folder=None):
+    return Path(folder or os.environ.get(FONTS_ENV) or default_fonts())
+
+
+def font_files(folder=None):
+    """The font files resvg may load: every .ttf, .otf and .ttc directly in folder (default
+    GEMMA_FONTS, else default_fonts()). Empty unless a Manrope file is among them."""
     try:
-        cmd = [chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
-               "--no-default-browser-check", "--disable-extensions", "--user-data-dir=" + tmp,
-               "--force-device-scale-factor=%s" % scale, "--window-size=%d,%d" % (width, height),
-               "--screenshot=" + str(png), Path(src).resolve().as_uri()]
+        files = sorted(p for p in fonts_folder(folder).iterdir()
+                       if p.is_file() and p.suffix.lower() in FONT_SUFFIXES)
+    except OSError:
+        return []
+    return files if any(p.name.lower().startswith("manrope") for p in files) else []
+
+
+def resvg_problem(resvg=None, fonts=None):
+    """Why the curator's PNG copies cannot be drawn, or None when resvg and Manrope are there."""
+    if not find_resvg(resvg):
+        where = resvg or os.environ.get(RESVG_ENV) or default_resvg()
+        return "resvg not found at %s (set %s; docs/operations.md)" % (where, RESVG_ENV)
+    if not (font_files() if fonts is None else fonts):
+        return "no Manrope font file in %s (set %s)" % (fonts_folder(), FONTS_ENV)
+    return None
+
+
+def _local(link):
+    link = link.strip()
+    return link.startswith("#") or link.lower().startswith("data:")
+
+
+def _css_ok(text):
+    """CSS that loads nothing: no @import, and url() only to #id or data:."""
+    return "@import" not in text.lower() and all(_local(m.group(2)) for m in _URL.finditer(text))
+
+
+def _clean_tree(text):
+    """The parsed SVG with every loader removed (see safe_svg), or None."""
+    if re.search(r"<!(DOCTYPE|ENTITY)", text, re.I):
+        return None
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return None
+    if root.tag != "{%s}svg" % _SVG_NS:
+        return None
+    for parent in list(root.iter()):
+        for child in list(parent):
+            if isinstance(child.tag, str) and child.tag.rsplit("}", 1)[-1] in _LOADERS:
+                parent.remove(child)
+    for el in root.iter():
+        for name, value in list(el.attrib.items()):
+            local = name.rsplit("}", 1)[-1].lower()
+            if (local.startswith("on") or (local == "href" and not value.strip().startswith("#"))
+                    or ("url(" in value.lower() and not _css_ok(value)) or (local == "style" and not _css_ok(value))):
+                del el.attrib[name]
+        if el.tag == "{%s}style" % _SVG_NS and not _css_ok("".join(el.itertext())):
+            el.clear()
+    return root
+
+
+def safe_svg(text):
+    """The SVG as bytes with everything that could load a file or a URL removed, or None when it
+    is not a plain SVG document (a DOCTYPE or entity, bad XML, another root). Keeps internal
+    references (#id), data: URLs inside CSS, text and shapes. Drops on* attributes as well.
+    Elements come out as ns0:svg and so on; resvg reads namespaces, not prefixes."""
+    root = _clean_tree(text)
+    return None if root is None else ET.tostring(root, encoding="utf-8")
+
+
+def beyond_manrope(root):
+    """True when drawn text holds a character outside the Manrope set this file measures (for
+    example Chinese or Japanese). Without a fallback font resvg draws such letters as boxes."""
+    known = _WIDTHS[500]
+    for el in root.iter():
+        if isinstance(el.tag, str) and el.tag.rsplit("}", 1)[-1] == "text":
+            if any(ch not in known and not ch.isspace() for ch in "".join(el.itertext())):
+                return True
+    return False
+
+
+def resvg_command(resvg, out, resources, fonts, scale=1, system_fonts=False):
+    """The command line for one resvg drawing. The SVG comes on stdin. With fonts (Manrope among
+    them) those files are loaded, Manrope named first, and system fonts only when system_fonts is
+    true; without fonts, resvg uses the system fonts."""
+    cmd = [str(resvg), "--quiet", "--resources-dir", str(resources)]
+    if fonts:
+        cmd += ["--font-family", "Manrope", "--sans-serif-family", "Manrope"]
+        if not system_fonts:
+            cmd.append("--skip-system-fonts")
+        for f in fonts:
+            cmd += ["--use-font-file", str(f)]
+    if scale != 1:
+        cmd += ["--zoom", str(scale)]
+    return cmd + ["-", str(Path(out).resolve())]
+
+
+def run_resvg(resvg, src, png, scale=1, fonts=None, system_fonts=False):
+    """Draw the SVG file src into png with resvg, after safe_svg(). fonts: the font files (default
+    font_files()). With Manrope, system fonts load only as a fallback for text Manrope cannot draw
+    (beyond_manrope), so every Latin card is the same on every machine. Without Manrope it draws
+    only when system_fonts is true (the contributor's preview); the curator's copies never do.
+    True when resvg exited cleanly; no PNG is left behind otherwise."""
+    fonts = font_files() if fonts is None else list(fonts)
+    png = Path(png).resolve()
+    root = _clean_tree(Path(src).read_text(encoding="utf-8"))
+    if not resvg or root is None or not (fonts or system_fonts):
+        return False
+    fallback = bool(fonts) and beyond_manrope(root)
+    data = ET.tostring(root, encoding="utf-8")
+    tmp = Path(tempfile.mkdtemp(prefix="cards-resvg-"))
+    try:
+        resources, home = tmp / "empty", tmp / "home"
+        resources.mkdir()
+        home.mkdir()
         try:
-            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+            res = subprocess.run(resvg_command(resvg, png, resources, fonts, scale, fallback), input=data,
+                                 env=chrome_env(home), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 timeout=120)
+            ok = res.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
-            return False
+            ok = False
+        if not ok and png.exists():
+            png.unlink()
+        return ok
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    return res.returncode == 0 and png.is_file()
 
 
-def write_preview(folder, rows, contributor=None, png=True):
+def write_preview(folder, rows, contributor=None, png=True, resvg=None):
     """Write the preview card in all three styles (card-tiles.svg, card-night.svg, card-hero.svg)
-    into folder, plus PNG copies when png is true and headless Chrome is found. Returns the paths."""
+    into folder, plus PNG copies when png is true: with resvg when one is given (resvg or
+    GEMMA_RESVG), installed or on PATH, else with headless Chrome when it is found. Returns the paths."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     stats = preview_stats(rows, contributor)
@@ -1493,10 +1732,16 @@ def write_preview(folder, rows, contributor=None, png=True):
         path = folder / ("card-%s.svg" % style)
         path.write_text(render_card(stats, style), encoding="utf-8", newline="\n")
         made.append(path)
-    chrome = find_chrome() if png else None
-    for path in list(made) if chrome else ():
-        if render_png(chrome, path, path.with_suffix(".png"), W, H):
-            made.append(path.with_suffix(".png"))
+    found = find_resvg(resvg, search_path=True) if png else None
+    chrome = find_chrome() if png and not found else None
+    for path in list(made) if (found or chrome) else ():
+        out = path.with_suffix(".png")
+        if found:
+            ok = run_resvg(found, path, out, system_fonts=True) and out.is_file()
+        else:
+            ok = render_png(chrome, path, out, W, H)
+        if ok:
+            made.append(out)
     return made
 
 

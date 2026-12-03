@@ -5,27 +5,59 @@ How the curator runs the community dataset day to day. Everything lives under
 
 ## The daily flow
 
-`python pipeline.py daily` runs nine steps in order. Each step is a command from
-`collect.py`, `recognition.py` or `tools/regrade.py`.
+`python pipeline.py daily` runs ten steps in order. Each step is a command from
+`collect.py`, `recognition.py`, `tools/regrade.py` or `cloudgrade.py`.
 
 1. **discover**: Kaggle search for contribution datasets, plus `refs.txt`, minus `blocked.txt`.
 2. **fetch**: download new or updated datasets into `inbox\`, within the size limits (see
    "Strangers' code" below). A refused download does not stop the run.
-3. **ingest**: check and index the new downloads in `store\`.
-4. **regrade-queue**: list the attempts the official grader has not graded yet. For the
-   curator's own contribution it lists only a fixed sample (see below).
-5. **regrade**: run the organiser's grader in WSL, 8 workers by default.
-6. **regrade-import**: record the grades in the store.
-7. **report**: write one private report per contributor in `reports\`.
-8. **recognition**: write cards in three styles (tiles, night, hero) and a badge per
+3. **ingest**: check and index the new downloads in `store\`. One bad bucket is refused on its
+   own; the others go on.
+4. **regrade-queue**: list the curator's own attempts the grader should check: a fixed sample
+   (see below). Other contributors' attempts are never queued on this PC.
+5. **regrade**: run the organiser's grader in WSL on that sample, 8 workers by default.
+6. **regrade-import**: record the grades in the store, with a fixed reason text.
+7. **grade-cloud**: grade other contributors' competition-task attempts on throwaway cloud VMs
+   (see "Cloud grading" below). Off unless `cloud-grading.json` switches it on.
+8. **report**: write one private report per contributor in `reports\`.
+9. **recognition**: write cards in three styles (tiles, night, hero) and a badge per
    contributor, as SVG and PNG, in `recognition\<date>\`.
-9. **export**: build the release folders in `release\<date>\`.
+10. **export**: build the release folders in `release\<date>\`.
 
 The first failing step stops the run. Later steps do not run. A rerun picks up where it
 stopped: fetch skips unchanged datasets, ingest skips downloads it already indexed, the
 grader skips attempts it already graded, and recognition and export skip when the store
 has not changed. Recognition and export build in a `.partial` folder first and only rename
 it into place when it is complete.
+
+## Card pictures
+
+The recognition step draws the PNG copies of cards and badges with resvg. resvg has no script
+engine, so a hostile name has nothing to run. Chrome never draws the curator's copies. Without
+resvg or the Manrope font file, the step stops with the reason and writes no PNG.
+
+- **Program.** resvg 0.50.0 for Windows x86_64, from the official release (published
+  11 November 2026):
+  `https://github.com/linebender/resvg/releases/download/v0.50.0/resvg-win-x86_64.zip`.
+  SHA-256 of the zip: `e4817e40ac63d3eb5c9e5762526cf6cc91f0cc108de38cd09dd60be765184efd`. It
+  matched the digest GitHub publishes for that asset (checked 3 December 2026). SHA-256 of the
+  unpacked `resvg.exe`: `905cbc0b9af8a0275e832c5b7608d05f75b69abc176b232975552004d8c48a1f`.
+- **Where.** `C:\Users\jason\.local\resvg\0.50.0\resvg.exe`, outside AppData and not on PATH.
+  `GEMMA_RESVG` names another copy; `recognition.py --resvg PATH` does the same for one run.
+- **Fonts.** `manrope.ttf` from `C:\Users\jason\CodingProjects\Visual Future\website\public\fonts`
+  (`GEMMA_FONTS` names another folder). resvg loads the .ttf, .otf and .ttc files in that folder
+  and no system fonts, so a Latin card looks the same on every machine. Text with letters
+  Manrope lacks (Chinese, Japanese) also gets the system fonts, since resvg would draw boxes.
+  resvg ignores tabular figures, so small numbers use Manrope's normal digits.
+- **Nothing else loads.** Before resvg sees a card, `cards.safe_svg` removes images, scripts,
+  external links, `@import` and on-event attributes. resvg reads the result from stdin, with an
+  empty resources folder and an environment without tokens.
+- **Update.** Download the new Windows asset only, compare its SHA-256 with the digest on the
+  release, unpack it into `C:\Users\jason\.local\resvg\<version>\`, change `RESVG_VERSION` in
+  `cards.py`, then draw the sample cards with both versions and compare them.
+- **Elsewhere.** A contributor's preview card (`pack.py build`) uses resvg when it is installed
+  or on PATH, else the locked-down Chrome. The forum picture `docs/cards/post-collage.png` is an
+  HTML page with made-up examples, so it stays on the locked-down Chrome.
 
 ## Discovery and private datasets
 
@@ -97,6 +129,15 @@ missing. By hand: `wsl -d Ubuntu-24.04 -u root -e mount -t drvfs A: /mnt/a`.
 
 The token never appears in a log. The pipeline removes it from every line.
 
+Logs, summaries and verdicts never quote contributed text: no usernames, dataset slugs,
+folder or file names, or test output. A contribution shows as a short hash with a fixed reason
+code, such as `refused: dataset 8c5de22f9c: dataset-too-large`. AI agents read these logs, so
+text a stranger chose must not reach them. To find the dataset behind a hash:
+
+- `python cloudgrade.py tag OWNER/SLUG` prints the hash of a known dataset.
+- `inbox\refused.jsonl` lists refused downloads with their dataset and full reason.
+- `store\ingest-rejections.jsonl` lists refused buckets with their folder and reason.
+
 ## Rerun one step
 
 Each step is a plain command. Run it from the NAS folder:
@@ -121,10 +162,11 @@ safe: it skips what is already done.
 
 ## Strangers' code: what protects the machine
 
-**What runs.** Regrading applies each contributor's patch and runs the task's tests with the
-organiser's grader. For a contributor's own tasks, the tests and the repository snapshot are
-theirs too. So code from strangers runs on Kernreactor, in WSL `Ubuntu-24.04` with Docker
-Desktop. Downloads are strangers' archives, unpacked on the target drive.
+**What runs.** Regrading applies a patch and runs the task's tests with the organiser's
+grader. Since 3 December 2026 regrading on Kernreactor runs only the curator's own attempts.
+Other contributors' attempts are graded on throwaway cloud VMs ("Cloud grading" below), with
+the same container settings plus gVisor. What still reaches Kernreactor from strangers is their
+archives: fetch downloads and unpacks them, and nothing in them is run.
 
 **What protects the machine.** `tools/regrade.py` gives every grading container these
 settings and checks them with `docker inspect` before the container starts:
@@ -158,12 +200,12 @@ had no network, saw no `/mnt/c` and no Docker socket, had its 2 GB file stopped 
 its many files stopped at the disk cap. Writes outside `/workspace` stayed inside the
 container and were gone afterwards.
 
-**What remains.** Every container shares the WSL 2 kernel with the other work on this
-machine. A kernel bug that lets code leave a container would reach that virtual machine,
-and through it the Windows drives WSL mounts (`/mnt/c`, `/mnt/s`). The settings make that
-much harder, not impossible. A container can still use its 2 CPUs and 4 GB for 300 seconds,
-and can write a few GB past the disk cap before the watch stops it. For datasets from
-`refs.txt` Kaggle gives no size up front, so fetch learns it only while downloading.
+**What remains.** On Kernreactor every container shares the WSL 2 kernel with the other work
+on this machine. A kernel bug that lets code leave a container would reach that virtual
+machine, and through it the Windows drives WSL mounts (`/mnt/c`, `/mnt/s`). That is why only
+the curator's own attempts are graded here. A container can still use its 2 CPUs and 4 GB for
+300 seconds, and can write a few GB past the disk cap before the watch stops it. For datasets
+from `refs.txt` Kaggle gives no size up front, so fetch learns it only while downloading.
 
 **A contribution looks malicious** (a "not graded: container hardening" note, a zip bomb,
 tests that probe the network or the host):
@@ -178,3 +220,103 @@ tests that probe the network or the host):
 4. Tell the contributor in the forum thread what was found, in plain words.
 5. Never regrade it again, also not a new version: leave it in `blocked.txt`. Then
    `Enable-ScheduledTask "Gemma community dataset daily"`.
+
+## Cloud grading
+
+**What it is.** Other contributors' attempts on competition tasks are graded on throwaway
+virtual machines (VMs) in a separate Google Cloud project, `gemma-community-grader`. Each VM
+grades one contributor and is deleted afterwards. There is no network path between this PC and
+a VM. In this version only competition tasks are graded in the cloud. Contributors' own tasks
+need their snapshots, which a later version will bring; those attempts stay ungraded until then.
+
+**Set up once.**
+
+1. Jason approves the project, then runs `tools\vm\create-project.ps1` in his own PowerShell.
+   It prints every step and asks for `yes`. It makes the project, a network with no way out,
+   a DNS server that answers nothing, a EUR 20 monthly budget with alerts, low quotas (no GPUs,
+   24 CPUs, no external addresses) and a narrow service account.
+2. Then `tools\vm\first-run.ps1` builds the grading image in the same project, grades the
+   curator's own 6 competition attempts on one VM as a test, proves that VM is cut off, deletes
+   every VM and temporary resource, and writes a cost record. Its header lists the cost of each
+   step (under EUR 3 for the run, plus the image at about EUR 1 to 2 a month).
+   - The build runs under the owner login, during this script only. The runner service account
+     gets no rights on anything the build uses.
+   - The build uses a separate temporary network with Cloud NAT, so the build VM reaches the
+     package servers without an external address. The grading network never changes.
+   - No SSH is used. The curator's grader, grading images and competition data (about 23 GB)
+     stream from WSL into a temporary private bucket. The build VM reads them with a read-only
+     token of a temporary build account and builds at boot (`tools\vm\build-image.sh`). It
+     reports each step in guest attributes, removes its SSH server and powers off.
+   - Afterwards the script deletes the build VM, NAT, router, build network, bucket and build
+     account, and checks that each one is gone. If one is not, it says which; delete it in the
+     console.
+   - Cloud NAT needs one NAT address. If the address quota of 0 refuses it, the script stops
+     before the upload. Raise `IN_USE_ADDRESSES` in europe-west4 to 1, run the script again, and
+     lower it back to 0 afterwards. Grading VMs never get an address either way.
+3. To switch the batch on, put `cloud-grading.json` in the root folder with
+   `{"enabled": true}`. Every other setting has a default (`DEFAULTS` in `cloudgrade.py`).
+   Without the file, or with `"enabled": false`, nothing runs.
+
+**How a batch works.**
+
+1. The `grade-cloud` step does something only when at least 5 contributors wait, or 7 days
+   have passed since the last batch.
+2. At home each waiting patch is read and screened. A patch that adds an exit hook, test-runner
+   internals, a JUnit file, `sys.argv`, `sys.modules`, `ctypes` or a similar trick is not sent.
+   It is recorded as not graded, with the reason "screened". An empty patch counts as not
+   resolved. A task the image cannot grade counts as not graded.
+3. The rest goes into one input per VM: task numbers and patch texts only. No usernames and no
+   attempt keys reach the VM.
+4. `tools\vm\run-batch.ps1` creates each VM with its input in the instance metadata. The VM has
+   no external address, no service account, no SSH server and no working DNS. Its network
+   refuses all traffic in both directions. Google deletes it after 2 hours in any case.
+5. The VM grades at boot with the organiser's grader under gVisor. It writes one verdict and
+   one reason letter per patch into its guest attributes, and the same lines to its serial port.
+6. Home reads those through the Google Cloud API, checks them and deletes the VM. A result with
+   an unknown key, an unknown reason, a different number of patches or a failed isolation check
+   is thrown away whole. Its patches wait for the next batch.
+7. Valid grades go into the store with `regrade_kind` set to `cloud-unverified-screened`. Such
+   a fix counts as fixed, but never as a rare or hardest fix until the curator has read the
+   patch. `python cloudgrade.py claims --root ROOT` lists those fixes;
+   `python cloudgrade.py confirm-fix --root ROOT KEY` records the check.
+
+**What it costs.**
+
+- One VM costs about EUR 0.32 an hour, billed per second. A contributor with 40 patches gets
+  32 minutes of planned time, at most EUR 0.17. The VM is deleted as soon as its results
+  arrive, so the bill is usually lower. Expect roughly EUR 6 per 100 contributing teams.
+- The image costs about EUR 0.05 per GB a month: EUR 1 to 2 a month.
+- Each run has a cap, EUR 15 by default (`euro_cap_per_run`). The step plans each VM's time
+  ahead and adds VMs only while the plan stays under the cap; the rest wait for the next batch.
+  The batch script refuses a plan above the cap, and deletes each VM at its planned time at
+  the latest. If this PC dies during a batch, Google's 2-hour limit is the worst case: about
+  EUR 0.65 per VM that had started.
+- Cost records: `C:\Users\jason\.gemma-gce\community-regrade\`, with `budget.json` and one
+  ledger per batch.
+
+**How to stop it.**
+
+1. Set `"enabled": false` in `cloud-grading.json`, or delete the file.
+2. Delete any grading VM that still runs:
+   `powershell -File tools\vm\reap.ps1 -MaxAgeMinutes 0`.
+3. To stop the image storage cost too, delete the image:
+   `gcloud compute images delete community-grader-DATE --project=gemma-community-grader`.
+
+**A batch looks wrong.**
+
+1. Read `ROOT\state\cloud\BATCH\summary.json` and the `vm-NN.outcome.json` files. They hold
+   counts and fixed reason codes only.
+2. A rejected VM leaves its patches waiting. After 2 failed batches a contributor is held:
+   their hash is listed under `failures` in `ROOT\state\cloud-grading.json`. Delete that entry
+   to try again.
+3. A contributor whose batches keep failing, or whose screened patches look like attacks: add
+   the owner to `blocked.txt` and tell them in the forum thread.
+4. Grades that look too good: run `cloudgrade.py claims` and read those patches before any card
+   or report shows them as rare or hardest.
+5. To import saved results again: `python cloudgrade.py import --root ROOT --batch-dir DIR`.
+6. Run the reaper, and check the console for VMs labelled `purpose=community-regrade`.
+
+**Credentials.** The batch acts as the service account `community-grader-runner`, through
+impersonation from the owner login. Each token lasts one hour, and no key file exists. The owner
+login's own refresh token on this PC remains the weak point. The header of
+`tools\vm\create-project.ps1` explains the trade-off.

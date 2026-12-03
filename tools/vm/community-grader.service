@@ -1,0 +1,16 @@
+[Unit]
+Description=Community grader: grade the batch in this VM's metadata once
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+ConditionPathExists=/opt/community-grader/grader_vm.py
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /opt/community-grader/grader_vm.py boot
+TimeoutStartSec=infinity
+StandardOutput=journal+console
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

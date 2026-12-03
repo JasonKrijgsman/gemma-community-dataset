@@ -186,8 +186,8 @@ repository), add the attempt id to `accept_patch_hits` in the plan. Otherwise se
 private dataset, even when it is accepted.
 
 A build that passes also writes a preview of the person's share card to `contribution/preview/`:
-`card-tiles.svg`, `card-night.svg` and `card-hero.svg`, plus PNG copies when headless Chrome is
-installed. It uses only the person's own grades, and each card says "Preview: before official
+`card-tiles.svg`, `card-night.svg` and `card-hero.svg`, plus PNG copies when resvg (preferred) or
+headless Chrome is installed. It uses only the person's own grades, and each card says "Preview: before official
 regrading". The preview stays on this machine: it is outside both parts, and `upload` leaves it out.
 
 ## Step 8. Ask for approval

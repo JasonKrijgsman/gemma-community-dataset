@@ -4,7 +4,8 @@
 Reads the curator's SQLite store (written by collect.py) and writes, into one release folder
 for the Hugging Face repository: CONTRIBUTORS.md, RARE-FIXES.md, CITATION.cff, citation.bib,
 index.md, badges/<kaggle_username>.svg and cards/<kaggle_username>.svg, plus PNG copies of the
-badges and cards when headless Chrome is available.
+badges and cards drawn with resvg (no script engine) when resvg and the Manrope font file are
+there. Without them there are no PNG copies; Chrome never draws the curator's copies.
 
 Every number comes from one shared function, recognise(). collect.py uses it too, for the
 personal reports. The rule, with the parameters at the top of this file:
@@ -38,9 +39,11 @@ personal reports. The rule, with the parameters at the top of this file:
   never takes a slot. Slots live in a small ledger (founding.json next to the store by default);
   a slot, once given, is never taken away.
 
-When cards.py sits next to this file, build() also writes every contributor's card in its three
-styles (cards/<kaggle_username>-tiles.svg, -night.svg, -hero.svg). spotlight() writes a forum
-update draft about new contributors; it writes nothing else.
+cards.py must sit next to this file: it holds the one markup escape and the one resvg launcher
+(safe_svg removes anything that could load a file or URL; a token-free environment; only the
+Manrope font files, set by GEMMA_FONTS or found in Visual Future's site fonts). build() also writes every contributor's card in its three styles
+(cards/<kaggle_username>-tiles.svg, -night.svg, -hero.svg). spotlight() writes a forum update
+draft about new contributors; it writes nothing else.
 
 Python 3.9 or newer, standard library only.
 
@@ -56,12 +59,9 @@ import os
 import re
 import shutil
 import sqlite3
-import subprocess
 import sys
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from xml.sax.saxutils import escape as xml_escape
 
 # ----------------------------------------------------------------------------- parameters
 
@@ -69,13 +69,15 @@ MIN_TEAMS = 10          # a task needs this many teams in its model class before
 RARE_MAX_SHARE = 0.10   # rare: at most this share of those teams fixed it (and at least one did)
 COMPETITION_TASKS = 129  # "competition tasks fixed out of 129"
 CURATOR_USER = "jasonkrijgsman"  # listed apart, outside every comparison and highlight
+UNVERIFIED_KIND = "cloud-unverified-screened"  # cloudgrade.KIND_CLOUD: no rare or hardest claim until checked
 FOUNDING_SLOTS = 50     # the first this many contributors carry the founding tag; a slot is never taken away
-CHROME_WINDOWS = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 
 TITLE = "Gemma 4 agent community dataset"
 CURATOR = ("Jason", "Krijgsman")
 LICENCE = "CC-BY-4.0"
 EMAIL_RE = re.compile(r"[^\s@<>()\[\]]+@[^\s@<>()\[\]]+")
+FORMAT_CHARS = re.compile("[‎‏‪-‮⁦-⁩﻿\ud800-\udfff￾￿]")
+NAME_MAX = 120  # longest name, team name or affiliation kept (cards.MAX_TEXT)
 SAFE_USER = re.compile(r"[^A-Za-z0-9._-]")
 REF_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 GEMMA_SIZE = re.compile(r"gemma[\w.:-]*?[-_:\s](e?\d+(?:\.\d+)?b)(?![a-z0-9])", re.I)
@@ -264,15 +266,61 @@ MANROPE_WOFF2_B64 = (
 
 # ----------------------------------------------------------------------------- text helpers
 
-def clean(text):
-    """One line, no control characters, no e-mail-like strings."""
-    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or ""))
+def clean(text, limit=None):
+    """One line, no control or direction characters, no e-mail-like strings; at most limit
+    characters when limit is given (names and team names use NAME_MAX)."""
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", str(text or ""))
+    text = FORMAT_CHARS.sub("", text)
     text = EMAIL_RE.sub("", text)
-    return re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit].rstrip() if limit and len(text) > limit else text
 
 
 def md_escape(text):
-    return re.sub(r"([\\`*_{}\[\]<>|#!~])", r"\\\1", text)
+    """Markdown text that stays text: & is escaped too, so an entity cannot bring back a
+    character clean() removed."""
+    return re.sub(r"([\\`*_{}\[\]<>|#!~&])", r"\\\1", text)
+
+
+def cards_module():
+    """cards.py from next to this file, or None when it is not there. It is loaded from its file
+    when the import system finds no cards.py here (or a different one)."""
+    here = Path(__file__).resolve().parent
+    try:
+        import cards
+        if Path(getattr(cards, "__file__", "")).resolve().parent == here:
+            return cards
+    except ImportError:
+        pass
+    mod = sys.modules.get("recognition_cards")
+    if mod is not None:
+        return mod
+    path = here / "cards.py"
+    if not path.is_file():
+        return None
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("recognition_cards", str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    sys.modules["recognition_cards"] = mod
+    return mod
+
+
+def shared():
+    """cards.py: it holds the one markup escape and the PNG launchers (resvg for the curator,
+    resvg or locked-down Chrome for a contributor's preview) that every SVG, HTML and PNG writer
+    in this repository uses. It stays a standalone file because contributors download it beside
+    pack.py, so the shared code lives there."""
+    mod = cards_module()
+    if mod is None:
+        raise RuntimeError("cards.py must sit beside recognition.py: it holds the shared markup "
+                           "escape and the PNG launchers")
+    return mod
+
+
+def xml_escape(text):
+    """Escape for SVG element text and attribute values alike (cards.esc)."""
+    return shared().esc(text)
 
 
 def file_user(username):
@@ -367,9 +415,9 @@ def read_store(store):
             user = clean(c["kaggle_username"])
             if user.lower() == owner:
                 p["user"] = user
-            p["name"] = p["name"] or clean(c["credit_name"])
-            p["team_name"] = p["team_name"] or clean(c["team_name"])
-            p["affiliation"] = p["affiliation"] or clean(c["affiliation"])
+            p["name"] = p["name"] or clean(c["credit_name"], NAME_MAX)
+            p["team_name"] = p["team_name"] or clean(c["team_name"], NAME_MAX)
+            p["affiliation"] = p["affiliation"] or clean(c["affiliation"], NAME_MAX)
             p["co_author"] = p["co_author"] or c["co_author_ok"] == 1
             p["public_counts_ok"] = p["public_counts_ok"] or c["public_counts_ok"] == 1
             p["buckets"].add(c["bucket"])
@@ -386,9 +434,10 @@ def read_store(store):
         except sqlite3.Error:
             pass
         attempts = []
+        kind = "a.regrade_kind" if "regrade_kind" in have["attempts"] else "NULL AS regrade_kind"
         for a in con.execute(
                 "SELECT a.key, a.contribution, a.instance_id, a.repeat, a.competition_task, a.regrade_resolved, "
-                "a.model_class, a.duplicate_of, a.collision, r.restricted, r.meta, c.bucket, c.version_time "
+                f"a.model_class, a.duplicate_of, a.collision, r.restricted, r.meta, c.bucket, c.version_time, {kind} "
                 "FROM attempts a JOIN contributions c ON c.key=a.contribution LEFT JOIN runs r ON r.key=a.run_key"):
             owner = key_owner.get(a["contribution"])
             if not owner:
@@ -415,6 +464,9 @@ def read_store(store):
                 "competition": a["competition_task"] == 1, "class": klass,
                 "grade": None if grade is None else int(grade == 1),
                 "order": (repeat_index(a["repeat"]), clean(meta.get("date")), clean(a["version_time"]), a["key"]),
+                # A cloud grade counts as a fix, but carries a rare or hardest claim only after a
+                # human read the patch (cloudgrade.py confirm-fix; review A3).
+                "checked": a["regrade_kind"] != UNVERIFIED_KIND,
                 "excluded": why})
         tasks = []
         for t in con.execute("SELECT t.instance_id, t.contribution, t.reference_resolved, c.bucket, c.version_time "
@@ -442,7 +494,7 @@ def read_teams(path):
         tid = r.get("teamid") or r.get("team") or r.get("teamname")
         if not tid:
             continue
-        name = clean(r.get("teamname") or r.get("team") or tid)
+        name = clean(r.get("teamname") or r.get("team") or tid, NAME_MAX)
         members = (r.get("teammemberusernames") or r.get("members") or r.get("kaggleusername")
                    or r.get("username") or "")
         for m in re.split(r"[,;|\s]+", members):
@@ -603,7 +655,7 @@ def recognise(raw, teams=None, curator=CURATOR_USER, private_counts=True):
             s["tried"].add(task)
             if ok:
                 s["fixed"].add(task)
-        if ok and not t["curator"]:
+        if ok and not t["curator"] and fa.get("checked", True):
             if is_rare(res, klass, task):
                 s["rare"].add(task)
             h = hardest_candidate(res, klass, task)
@@ -661,7 +713,7 @@ def recognise(raw, teams=None, curator=CURATOR_USER, private_counts=True):
                 if fa is None or not fa["public"]:
                     strip.append(0)
                 elif fa["grade"] == 1:
-                    strip.append(3 if is_rare(res, klass, task) else 2)
+                    strip.append(3 if is_rare(res, klass, task) and fa.get("checked", True) else 2)
                 else:
                     strip.append(1)
         t["strip"] = bytes(strip)
@@ -945,7 +997,7 @@ def index_md(people, base_url):
     return f"""# Your recognition files
 
 Each contributor with a Kaggle username has a badge and a share card, named after the
-username. Both come as SVG and, when the release was built with headless Chrome, as PNG.
+username. Both come as SVG and, when the release was built with resvg, as PNG.
 
 - Badge: `badges/<kaggle_username>.svg` and `.png` (the PNG is drawn at twice the size; show it 20 pixels high)
 - Share card (1200 x 630): `cards/<kaggle_username>.svg` and `.png`
@@ -1203,7 +1255,7 @@ def _head(name, team, role, dark_text=INK):
              f'<text x="60" y="94" font-size="20" font-weight="700" letter-spacing="3" '
              f'fill="{ACCENT}">GEMMA 4 AGENT COMMUNITY DATASET</text>',
              f'<text x="1140" y="94" font-size="16" font-weight="700" letter-spacing="3" '
-             f'text-anchor="end" fill="{MUTED}">{role}</text>',
+             f'text-anchor="end" fill="{MUTED}">{xml_escape(role)}</text>',
              f'<line x1="60" y1="118" x2="1140" y2="118" stroke="{RULE}" stroke-width="2"/>']
     for i, line in enumerate(lines):
         parts.append(f'<text x="60" y="{y0 + i * step}" font-size="{size}" font-weight="800" '
@@ -1222,7 +1274,7 @@ def _frame(name, role, body, font_css=True):
     if font_css:
         style = ("<defs><style>@font-face{font-family:'Manrope';font-weight:500 800;font-style:normal;"
                  f"src:url(data:font/woff2;base64,{MANROPE_WOFF2_B64}) format('woff2');}}</style></defs>")
-    t = f"{xml_escape(name)}, {role.lower()}, {xml_escape(TITLE)}"
+    t = xml_escape(f"{name}, {role.lower()}, {TITLE}")  # used as text and as an attribute value
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" '
             f'font-family="{FONT}" role="img" aria-label="{t}">\n'
             f"<title>{t}</title>\n{style}\n" + "\n".join(body) + "\n</svg>\n")
@@ -1338,14 +1390,16 @@ def _card_b(name, role, card, field_attempts, n_contrib):
 
 # ----------------------------------------------------------------------------- png
 
-def find_chrome():
-    """Headless Chrome for the PNG copies: CHROME_PATH, else the usual Windows install."""
-    p = os.environ.get("CHROME_PATH")
-    if p and Path(p).is_file():
-        return p
-    if os.name == "nt" and Path(CHROME_WINDOWS).is_file():
-        return CHROME_WINDOWS
-    return None
+def find_resvg(path=None):
+    """resvg for the PNG copies: path, else GEMMA_RESVG, else the installed default
+    (cards.default_resvg, docs/operations.md). None when it is missing: then there are no PNG
+    copies, and never a Chrome fallback."""
+    return shared().find_resvg(path)
+
+
+def png_problem(resvg=None):
+    """Why the PNG copies cannot be drawn (resvg or the Manrope font file missing), or None."""
+    return shared().resvg_problem(resvg)
 
 
 def png_size(path):
@@ -1358,30 +1412,28 @@ def png_size(path):
     return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
 
 
-def render_png(chrome, svg, png, scale=1):
-    """Draw one SVG at its own size (times scale) with headless Chrome. True when the PNG is right."""
+def render_png(svg, png, scale=1, resvg=None):
+    """Draw one SVG at its own size (times scale) with resvg (cards.run_resvg: no script engine,
+    nothing loaded but the Manrope font files, no system fonts). True when the PNG is right.
+    Fails closed: without resvg or Manrope, no PNG and False, never a Chrome fallback."""
     m = re.search(r'<svg[^>]*?\swidth="(\d+)"[^>]*?\sheight="(\d+)"', Path(svg).read_text(encoding="utf-8"))
-    if not m:
+    resvg = find_resvg(resvg)
+    if not m or not resvg:
         return False
     w, h = int(m.group(1)), int(m.group(2))
     png = Path(png).resolve()
-    tmp = tempfile.mkdtemp(prefix="recog-png-")
-    try:
-        cmd = [chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
-               "--no-default-browser-check", "--disable-extensions", f"--user-data-dir={tmp}",
-               f"--force-device-scale-factor={scale}", f"--window-size={w},{h}",
-               "--default-background-color=00000000", f"--screenshot={png}", Path(svg).resolve().as_uri()]
-        try:
-            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-    return res.returncode == 0 and png_size(png) == (w * scale, h * scale)
+    ok = shared().run_resvg(resvg, svg, png, scale) and png_size(png) == (w * scale, h * scale)
+    if not ok and png.exists():
+        png.unlink()
+    return ok
 
 
-def write_pngs(items, chrome, jobs=4):
-    """items: (svg path, scale). Identical SVGs are drawn once and copied. Returns PNGs written."""
+def write_pngs(items, resvg=None, jobs=4):
+    """items: (svg path, scale). Identical SVGs are drawn once and copied. Draws with resvg (path,
+    GEMMA_RESVG or the installed default); writes nothing without it. Returns PNGs written."""
+    resvg = find_resvg(resvg)
+    if not resvg or not items:
+        return 0
     first, copies, unique = {}, [], []
     for svg, scale in items:
         key = (Path(svg).read_bytes(), scale)
@@ -1392,7 +1444,7 @@ def write_pngs(items, chrome, jobs=4):
             unique.append((svg, scale))
     with ThreadPoolExecutor(max_workers=jobs) as ex:
         ok = dict(zip([s for s, _ in unique],
-                      ex.map(lambda it: render_png(chrome, it[0], Path(it[0]).with_suffix(".png"), it[1]), unique)))
+                      ex.map(lambda it: render_png(it[0], Path(it[0]).with_suffix(".png"), it[1], resvg), unique)))
     n = sum(ok.values())
     for svg, src in copies:
         if ok.get(src):
@@ -1403,19 +1455,12 @@ def write_pngs(items, chrome, jobs=4):
 
 # ----------------------------------------------------------------------------- main
 
-def cards_module():
-    """cards.py from next to this file, or None when it is not there."""
-    try:
-        import cards
-    except ImportError:
-        return None
-    return cards if Path(getattr(cards, "__file__", "")).resolve().parent == Path(__file__).resolve().parent else None
-
-
 def build(store, out, version="0.1.0", date=None, base_url="https://example.org/gemma-community-dataset",
-          card_style="a", teams_csv=None, curator=CURATOR_USER, private_counts=True, png=None, ledger=None):
-    """Write the release folder. png: None draws PNGs when Chrome is found, False never. ledger:
-    the founding ledger (default founding.json next to the store); new grants are added to it."""
+          card_style="a", teams_csv=None, curator=CURATOR_USER, private_counts=True, png=None, ledger=None,
+          resvg=None):
+    """Write the release folder. png: None draws PNGs with resvg (resvg, else GEMMA_RESVG, else the
+    installed default) when it and the Manrope font file are there, False never. ledger: the
+    founding ledger (default founding.json next to the store); new grants are added to it."""
     date = date or datetime.date.today().isoformat()
     res = recognise(read_store(store), read_teams(teams_csv) if teams_csv else None, curator, private_counts)
     ledger = Path(ledger) if ledger else default_ledger(store)
@@ -1453,9 +1498,9 @@ def build(store, out, version="0.1.0", date=None, base_url="https://example.org/
             for style in C.STYLES:
                 w(f"cards/{p['file']}-{style}.svg", C.render_card(stats, style))
                 items.append((out / "cards" / f"{p['file']}-{style}.svg", 1))
-    chrome = find_chrome() if png is not False else None
-    n_png = write_pngs(items, chrome) if chrome and items else 0
-    note = f", {n_png} PNG files" if chrome else ("" if png is False else ", no PNG files (headless Chrome not found)")
+    problem = png_problem(resvg) if png is not False else None
+    n_png = write_pngs(items, resvg) if png is not False and not problem else 0
+    note = "" if png is False else (f", no PNG files ({problem})" if problem else f", {n_png} PNG files")
     n_cards = sum(1 for p in people.values() if p["file"])
     n_founding = sum(1 for p in people.values() if p.get("founding"))
     print(f"{len(people)} contributors ({n_founding} founding), {n_cards} badges and card sets{note}, "
@@ -1540,6 +1585,8 @@ def main(argv=None):
                     help="show counts from private attempts for contributors who opted in (default on)")
     ap.add_argument("--card-style", choices=("a", "b"), default="a", help="a is calm, b is bolder")
     ap.add_argument("--no-png", action="store_true", help="skip the PNG copies")
+    ap.add_argument("--resvg", help="resvg for the PNG copies (default: GEMMA_RESVG, else the installed "
+                    "copy named in docs/operations.md)")
     a = ap.parse_args(argv)
     if a.date and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", a.date):
         sys.exit("--date must look like 2026-12-03")
@@ -1552,7 +1599,7 @@ def main(argv=None):
     if not a.out:
         ap.error("--out is required")
     build(a.store, a.out, a.version, a.date, a.base_url, a.card_style, a.teams, a.curator, a.private_counts,
-          False if a.no_png else None, a.founding_ledger)
+          False if a.no_png else None, a.founding_ledger, a.resvg)
 
 
 if __name__ == "__main__":

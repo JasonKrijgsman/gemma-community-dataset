@@ -54,6 +54,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cloudgrade  # noqa: E402  (fixed reasons, id rule, short tags)
 import pack  # noqa: E402
 import recognition  # noqa: E402
 
@@ -117,8 +118,12 @@ CREATE TABLE IF NOT EXISTS collision_reviews(
 # Columns added after the first stores were made; db() adds them to an older store.
 ADDED = {"contributions": ["owner TEXT", "origin TEXT", "version_time TEXT", "public_counts_ok INTEGER",
                            "affiliation TEXT", "listed_ref TEXT"],
-         "attempts": ["fingerprint TEXT", "collision TEXT", "models TEXT", "model_class TEXT"],
-         "tasks": ["task_key TEXT", "reference_resolved INTEGER", "reference_note TEXT"]}
+         "attempts": ["fingerprint TEXT", "collision TEXT", "models TEXT", "model_class TEXT",
+                      "regrade_kind TEXT"],
+         "tasks": ["task_key TEXT", "reference_resolved INTEGER", "reference_note TEXT", "reference_kind TEXT"]}
+# Log lines name a contribution by a short hash, never by its owner, slug, folder or file names:
+# AI agents read these logs (attack-path review C5). The hash of OWNER/SLUG: cloudgrade.py tag.
+tag = cloudgrade.short_tag
 INDEXES = """
 CREATE INDEX IF NOT EXISTS attempts_task ON attempts(instance_id);
 CREATE INDEX IF NOT EXISTS attempts_fingerprint ON attempts(fingerprint);
@@ -200,7 +205,7 @@ def discover(extra_refs: Path | None):
             if ref and not ref.startswith("#") and REF_RE.match(ref):
                 refs.setdefault(ref, {"ref": ref, "lastUpdated": None, "via": "refs-file"})
     for ref in [x for x in refs if is_blocked(x)]:
-        print(f"  blocked: {ref} (in {BLOCKED.name})")
+        print(f"  blocked: dataset {tag(ref)} (in {BLOCKED.name})")
         del refs[ref]
     now = pack.now_utc()
     for ref, r in refs.items():
@@ -297,7 +302,9 @@ def download(ref: str, folder: Path, cap, limits: Limits) -> bool:
     the drive falls below the free-space floor. False when the Kaggle CLI fails."""
     folder.mkdir(parents=True)
     extra = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
-    proc = subprocess.Popen(kaggle() + ["datasets", "download", "-d", ref, "-p", str(folder)], **extra)
+    # The CLI's own lines name the dataset and its files: they stay out of the log (review C5).
+    proc = subprocess.Popen(kaggle() + ["datasets", "download", "-d", ref, "-p", str(folder)],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **extra)
     while True:
         try:
             code = proc.wait(timeout=FETCH_POLL_SECONDS)
@@ -315,36 +322,96 @@ def download(ref: str, folder: Path, cap, limits: Limits) -> bool:
             return code == 0
 
 
+# Archive member names that Windows treats specially are refused: a colon (alternate data
+# streams, drive letters), a name part ending in a dot or space, a reserved device name with or
+# without extension, NUL or control characters, a backslash, or two members that are one file
+# (or one folder) on a case-insensitive drive. A refusal logs a fixed reason code and a short
+# hash of the member name, never the name itself: log text is read by AI agents.
+WIN_RESERVED = ({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} |
+                {p + d for p in ("COM", "LPT") for d in "0123456789¹²³"})
+MEMBER_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")
+SAFE_LABEL = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def name_hash(name) -> str:
+    """Short hash of a contributed name, for log lines that must not quote it."""
+    return hashlib.sha256(str(name).encode("utf-8", "backslashreplace")).hexdigest()[:12]
+
+
+def member_name_problem(raw: str):
+    """Reason code when an archive member name is unsafe on Windows, else None."""
+    if MEMBER_CONTROL.search(raw):
+        return "control-character"
+    if "\\" in raw:
+        return "backslash"
+    if ":" in raw:
+        return "colon"
+    for part in raw.split("/"):
+        if part in ("", ".", ".."):
+            continue  # paths that leave the target are refused after resolving
+        if part[-1] in ". ":
+            return "trailing-dot-or-space"
+        if part.split(".", 1)[0].rstrip(" ").upper() in WIN_RESERVED:
+            return "reserved-name"
+    return None
+
+
+def archive_label(zpath: Path) -> str:
+    """An archive's name for a log line when it is plain, else a short hash of it (a nested
+    archive's name is a member name too)."""
+    return zpath.name if SAFE_LABEL.fullmatch(zpath.name) else f"archive {name_hash(zpath.name)}"
+
+
 def safe_extract(zpath: Path, target: Path, limits: Limits, budget: list) -> int:
     """Unpack one zip into target after checking its file count, total size, packing ratio,
-    paths and the free space. budget[0] is what the download may still unpack. Every member is
-    counted as it is written, so a header that understates a size cannot slip past."""
+    member names, paths and the free space. budget[0] is what the download may still unpack.
+    Every member is counted as it is written, so a header that understates a size cannot slip past."""
     import zipfile
     import zlib
+    label = archive_label(zpath)
     try:
         zf = zipfile.ZipFile(zpath)
     except (OSError, zipfile.BadZipFile) as exc:
-        raise Refused(f"{zpath.name} is not a readable zip: {exc}")
+        raise Refused(f"{label} is not a readable zip ({type(exc).__name__})")
     with zf:
         infos = zf.infolist()
         if len(infos) > limits.max_files:
-            raise Refused(f"{zpath.name} holds {len(infos):,} files, more than {limits.max_files:,}")
+            raise Refused(f"{label} holds {len(infos):,} files, more than {limits.max_files:,}")
         total = sum(i.file_size for i in infos)
         if total > budget[0]:
-            raise Refused(f"{zpath.name} unpacks to {gb(total)}; one download may unpack at most "
+            raise Refused(f"{label} unpacks to {gb(total)}; one download may unpack at most "
                           f"{gb(limits.max_unpacked)}")
         packed = max(1, zpath.stat().st_size)
         if total >= limits.ratio_floor and total / packed > limits.max_ratio:
-            raise Refused(f"{zpath.name} unpacks to {total / packed:.0f} times its size (at most "
+            raise Refused(f"{label} unpacks to {total / packed:.0f} times its size (at most "
                           f"{limits.max_ratio}); it looks like a zip bomb")
-        check_free(target, total, limits, f"unpacking {zpath.name}")
+        check_free(target, total, limits, f"unpacking {label}")
         target.mkdir(parents=True, exist_ok=True)
         base = target.resolve()
-        plan = []
+        plan, spelling, kinds = [], {}, {}
         for info in infos:
-            p = (base / info.filename).resolve()
-            if p != base and base not in p.parents:
-                raise Refused(f"unsafe path in {zpath.name}: {info.filename!r}")
+            raw = info.orig_filename  # before zipfile cuts it at a NUL or turns \ into /
+            code = member_name_problem(raw)
+            if code:
+                raise Refused(f"unsafe member name in {label}: {code} (name sha256 {name_hash(raw)})")
+            try:
+                p = (base / info.filename).resolve()
+            except (OSError, ValueError):
+                p = None
+            if p is None or (p != base and base not in p.parents):
+                raise Refused(f"unsafe path in {label}: leaves-target (name sha256 {name_hash(raw)})")
+            rel = p.relative_to(base).parts
+            for i in range(1, len(rel) + 1):  # one spelling per file or folder, whatever the case
+                exact = "/".join(rel[:i])
+                if spelling.setdefault(exact.casefold(), exact) != exact:
+                    code = "case-collision"
+            key = "/".join(rel).casefold()
+            if not code and rel and key in kinds and not (kinds[key] and info.is_dir()):
+                code = "duplicate-name"
+            if code:
+                raise Refused(f"unsafe member name in {label}: {code} (name sha256 {name_hash(raw)})")
+            if rel:
+                kinds[key] = kinds.get(key, True) and info.is_dir()
             plan.append((info, p))
         written = 0
         for info, p in plan:
@@ -353,15 +420,16 @@ def safe_extract(zpath: Path, target: Path, limits: Limits, budget: list) -> int
                 continue
             p.parent.mkdir(parents=True, exist_ok=True)
             n = 0
+            h = name_hash(info.orig_filename)
             try:
                 with zf.open(info) as src, open(p, "wb") as out:
                     for block in iter(lambda: src.read(1 << 20), b""):
                         n += len(block)
                         if n > info.file_size or written + n > budget[0]:
-                            raise Refused(f"{zpath.name}: {info.filename!r} is larger than its zip header says")
+                            raise Refused(f"{label}: a member is larger than its zip header says (name sha256 {h})")
                         out.write(block)
             except (OSError, EOFError, RuntimeError, NotImplementedError, zipfile.BadZipFile, zlib.error) as exc:
-                raise Refused(f"{zpath.name}: cannot unpack {info.filename!r}: {type(exc).__name__}: {exc}")
+                raise Refused(f"{label}: cannot unpack a member: {type(exc).__name__} (name sha256 {h})")
             written += n
         budget[0] -= written
         return written
@@ -381,9 +449,23 @@ def unpack_download(download_dir: Path, incoming: Path, limits: Limits):
     unzip_nested(incoming, limits, budget)
 
 
+REFUSAL_CODES = (("Kaggle lists it at", "dataset-too-large"), ("the download passed the", "download-too-large"),
+                 ("must keep", "no-room"), ("fell below", "no-room"), ("not a readable zip", "not-a-zip"),
+                 ("files, more than", "too-many-files"), ("may unpack at most", "unpacks-too-large"),
+                 ("zip bomb", "zip-bomb"), ("unsafe member name", "unsafe-member-name"),
+                 ("unsafe path", "unsafe-path"), ("larger than its zip header", "header-understates-size"),
+                 ("cannot unpack", "cannot-unpack"))
+
+
+def refusal_code(reason: str) -> str:
+    """A fixed code for a refusal, for log lines (the full reason goes to inbox/refused.jsonl)."""
+    return next((code for words, code in REFUSAL_CODES if words in reason), "refused")
+
+
 def fetch(limits: Limits | None = None, allow_large=()):
-    """Download new or updated contributions. A refused one keeps its previous copy; the reason
-    is printed as `  refused: OWNER/SLUG: reason` (pipeline.py puts it in the run summary)."""
+    """Download new or updated contributions. A refused one keeps its previous copy. The log line
+    is `  refused: dataset TAG: CODE` (pipeline.py puts it in the run summary); the dataset ref and
+    the full reason go to inbox/refused.jsonl, which only the curator reads."""
     limits = limits or Limits()
     allowed = {a.strip().lower() for a in allow_large or ()}
     refs = pack.read_json(INBOX / "refs.json", []) or []
@@ -391,10 +473,10 @@ def fetch(limits: Limits | None = None, allow_large=()):
     for r in refs:
         ref = r.get("ref") or ""
         if not REF_RE.match(ref):
-            print(f"  skipped {ref!r}: not owner/slug")
+            print(f"  skipped dataset {tag(ref)}: not owner/slug")
             continue
         if is_blocked(ref):
-            print(f"  skipped {ref}: blocked in {BLOCKED.name}")
+            print(f"  skipped dataset {tag(ref)}: blocked in {BLOCKED.name}")
             continue
         dest = INBOX / ref.replace("/", "__")
         stamp = stamp_path(dest)
@@ -415,15 +497,18 @@ def fetch(limits: Limits | None = None, allow_large=()):
                 raise Refused(f"Kaggle lists it at {gb(size)}, above the {gb(limits.max_dataset)} cap; "
                               f"pass --allow-large {ref} to fetch it")
             check_free(INBOX, size or 0, limits, "the download")
-            print(f"Downloading {ref} ...")
+            print(f"Downloading dataset {tag(ref)} ...")
             if not download(ref, dl, None if large else limits.max_dataset, limits):
-                print(f"  failed: {ref}; the previous copy stays")
+                print(f"  failed: dataset {tag(ref)}; the previous copy stays")
                 shutil.rmtree(dl, ignore_errors=True)
                 continue
             unpack_download(dl, incoming, limits)
         except Refused as exc:
-            print(f"  refused: {ref}: {exc}; the previous copy stays")
+            print(f"  refused: dataset {tag(ref)}: {refusal_code(str(exc))}; the previous copy stays")
             refused.append({"ref": ref, "reason": str(exc)})
+            with open(INBOX / "refused.jsonl", "a", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps({"tag": tag(ref), "ref": ref, "code": refusal_code(str(exc)),
+                                    "reason": str(exc), "at": pack.now_utc()}) + "\n")
             for d in (incoming, dl):
                 shutil.rmtree(d, ignore_errors=True)
             continue
@@ -656,32 +741,71 @@ def inside(root: Path, rel):
     return p if p.is_file() else None
 
 
-def ingest(dirs, local_owner: str | None = None):
+def bucket_tag(root: Path) -> str:
+    """The short hash that names a bucket in log lines: of the download folder fetch made for it
+    (OWNER__SLUG, the same hash as the dataset ref), else of the folder itself."""
+    try:
+        stamps = fetch_stamps(root)
+    except OSError:
+        stamps = []
+    return tag(stamps[0][1].name if len(stamps) == 1 else Path(root).name)
+
+
+def reject(root: Path, code: str, detail: str = "") -> int:
+    """Log a refused bucket as a hash and a fixed code; the detail goes to a curator-only file."""
+    t = bucket_tag(root)
+    print(f"REJECTED bucket {t}: {code}")
+    STORE.mkdir(parents=True, exist_ok=True)
+    with open(STORE / "ingest-rejections.jsonl", "a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps({"tag": t, "path": str(root), "code": code, "detail": str(detail)[:500],
+                            "at": pack.now_utc()}, ensure_ascii=False) + "\n")
+    return 0
+
+
+def ingest(dirs, local_owner: str | None = None, dirs_file: str | None = None):
+    """Check and index buckets. Each bucket is its own unit: an error in one (a deeply nested JSON
+    file, an unreadable file) rolls back that bucket only and the run goes on (review C7)."""
     con = db()
     if local_owner is not None and not OWNER_RE.match(local_owner):
         sys.exit("--local-owner must be a Kaggle username")
+    if dirs_file:  # pipeline.py passes download folders in a file, so their names stay out of the log
+        dirs = list(dirs or []) + [ln.strip() for ln in Path(dirs_file).read_text(encoding="utf-8").splitlines()
+                                   if ln.strip()]
     n_att = 0
     now = norm_time(pack.now_utc())
     for root in find_buckets(dirs or [INBOX]):
         root = root.resolve()
+        try:
+            n_att += _ingest_bucket(con, root, local_owner, now)
+        except Exception as exc:  # noqa: BLE001 - one bad upload never stops the others
+            con.rollback()
+            reject(root, "unreadable-bucket", type(exc).__name__)
+    found = refresh_collisions(con)
+    con.commit()
+    waiting = sum(1 for c in found if c["status"] == "awaiting review")
+    print(f"{n_att} attempts read. {len(found)} copies held by more than one owner, {waiting} awaiting review "
+          f"in {STORE / 'collisions.jsonl'}.")
+
+
+def _ingest_bucket(con, root: Path, local_owner, now) -> int:
+    """Index one bucket. Returns the number of attempts read; 0 when the bucket is refused."""
+    n_att = 0
+    if True:  # keeps the indentation of the checks below as they were inside the loop
         errors, warns = pack.check(root, quiet=True)
         if errors:
-            print(f"REJECTED {root}: {len(errors)} error(s); first: {errors[0]}")
-            continue
+            return reject(root, "check-failed", f"{len(errors)} error(s); first: {errors[0]}")
         rec = pack.read_json(root / "contribution.json")
         c = rec.get("contributor") or {}
         stamps = fetch_stamps(root)
         if len(stamps) > 1:
-            print(f"REJECTED {root}: more than one fetch stamp above it; fetch it again")
-            continue
+            return reject(root, "two-fetch-stamps")
         fetched = pack.read_json(stamps[0][0], {}) if stamps else {}
         fetched = fetched if isinstance(fetched, dict) else {}
         ref = fetched.get("ref")
         listed_ref = None
         if ref:
             if not REF_RE.match(str(ref)) or stamps[0][1].name != str(ref).replace("/", "__"):
-                print(f"REJECTED {root}: the fetch stamp does not match the folder fetch made for it; fetch it again")
-                continue
+                return reject(root, "stamp-does-not-match-folder")
             # A dataset that is the public bucket itself is the published copy: the one to link to.
             listed_ref = str(ref) if stamps[0][1] == root and rec.get("bucket") == "public" else None
             owner, origin = str(ref).split("/")[0].lower(), "kaggle"
@@ -690,34 +814,28 @@ def ingest(dirs, local_owner: str | None = None):
         elif local_owner:
             ref, owner, origin, version_time = None, local_owner.lower(), "local", now
         else:
-            print(f"REJECTED {root}: no Kaggle dataset owner is recorded for it (collect.py fetch records "
-                  "one); for your own test folders pass --local-owner")
-            continue
+            return reject(root, "no-recorded-owner", "collect.py fetch records one; for test folders "
+                                                     "pass --local-owner")
         named = str(c.get("kaggle_username") or "").strip().lower()
         if named != owner:
-            print(f"REJECTED {root}: contribution.json names {named or 'nobody'}, but the dataset belongs "
-                  f"to {owner}")
-            continue
+            return reject(root, "owner-mismatch", f"contribution.json names {named or 'nobody'}; dataset of {owner}")
         bucket = rec.get("bucket")
         if bucket not in ("public", "private"):
-            print(f"REJECTED {root}: bucket is {bucket!r}, not public or private")
-            continue
+            return reject(root, "bad-bucket-name")
         ckey = f"{owner}:{bucket}"
         prev = con.execute("SELECT ref, origin, version_time, listed_ref FROM contributions WHERE key=?",
                            (ckey,)).fetchone()
         if prev and (prev[0] or None) != (ref or None):
             if prev[1] != origin:
-                print(f"REJECTED {root}: {ckey} already came from {prev[0] or 'a local folder'}; "
-                      "remove one of the two first")
-                continue
+                return reject(root, "bucket-from-two-origins", f"{ckey} already came from {prev[0] or 'a local folder'}")
             # The same owner's bucket in two of their datasets (the private upload holds public/,
             # and the approved public copy holds it again): the newer version wins.
             if (prev[2] or "") > (version_time or ""):
                 if listed_ref and not prev[3]:
                     con.execute("UPDATE contributions SET listed_ref=? WHERE key=?", (listed_ref, ckey))
                     con.commit()
-                print(f"skipped {root}: {ckey} came from a newer version of {prev[0]}")
-                continue
+                print(f"skipped bucket {bucket_tag(root)}: a newer version of it is indexed")
+                return 0
             listed_ref = listed_ref or prev[3]
         # A newer upload of the same bucket replaces the older one. Fingerprint history stays.
         for table in ("runs", "attempts", "tasks", "items", "uploads"):
@@ -730,6 +848,7 @@ def ingest(dirs, local_owner: str | None = None):
                 c.get("credit_name"), c.get("team_name"), flag(c.get("co_author_ok")), flag(c.get("contact_ok")),
                 rec.get("tool_version"), rec.get("created_utc"), pack.now_utc(), json.dumps(rec.get("counts")),
                 owner, origin, version_time, flag(c.get("public_counts_ok")), c.get("affiliation"), listed_ref))
+        bad_ids = 0
         for run_dir in sorted((root / "runs").glob("*")) if (root / "runs").is_dir() else []:
             meta = pack.read_json(run_dir / "run.json", {}) or {}
             rid = str(meta.get("id") or run_dir.name)
@@ -745,6 +864,9 @@ def ingest(dirs, local_owner: str | None = None):
                 f"{ckey}/{meta['adapter_id']}" if meta.get("adapter_id") else None, json.dumps(meta)))
             for row in pack.iter_jsonl(run_dir / "attempts.jsonl"):
                 if not isinstance(row, dict) or not row.get("attempt_id"):
+                    continue
+                if row.get("instance_id") is not None and not cloudgrade.valid_id(row.get("instance_id")):
+                    bad_ids += 1  # in both buckets: a task id reaches file names when graded (A5)
                     continue
                 files = {}
                 for k, v in (row.get("files") or {}).items():
@@ -785,6 +907,9 @@ def ingest(dirs, local_owner: str | None = None):
             for row in pack.iter_jsonl(tf):
                 if not isinstance(row, dict) or not row.get("instance_id"):
                     continue
+                if not cloudgrade.valid_id(row.get("instance_id")):
+                    bad_ids += 1  # the id is used as a file name pattern just below (A5)
+                    continue
                 tkey = f"{(row.get('repo') or '').lower()}@{(row.get('base_commit') or '')[:12]}:{row.get('instance_id')}"
                 snap = next(iter((tf.parent / "snapshots").glob(f"{row.get('instance_id')}.*")), None) \
                     if (tf.parent / "snapshots").exists() else None
@@ -809,12 +934,17 @@ def ingest(dirs, local_owner: str | None = None):
                         ckey, r.get("ref"), r.get("date"), r.get("description"), r.get("status"),
                         _num(r.get("publicScore")), _num(r.get("privateScore"))))
         con.commit()
-        print(f"ingested {root} as {ckey}" + (f" ({len(warns)} warning(s))" if warns else ""))
-    found = refresh_collisions(con)
-    con.commit()
-    waiting = sum(1 for c in found if c["status"] == "awaiting review")
-    print(f"{n_att} attempts read. {len(found)} copies held by more than one owner, {waiting} awaiting review "
-          f"in {STORE / 'collisions.jsonl'}.")
+        print(f"ingested bucket {bucket_tag(root)}" + (f" ({len(warns)} warning(s))" if warns else "")
+              + (f"; {bad_ids} row(s) with an invalid task id skipped" if bad_ids else ""))
+    return n_att
+
+
+def _read_trace(path: Path):
+    """A trace for the release, or None when it cannot be read (too deeply nested included)."""
+    try:
+        return pack.read_json(path)
+    except RecursionError:
+        return None
 
 
 def _num(v):
@@ -834,15 +964,19 @@ def hash_sample(keys, size: int) -> set:
 
 
 def regrade_queue(out: Path, curator: str | None = None, curator_sample: int = CURATOR_SAMPLE):
-    """Attempts with a patch, and reference fixes of shared tasks, for the official grader
-    (swegemma verify_task) to rerun. An attempt without a patch is graded here and now: not
-    resolved, as in the organiser's metric.
+    """The curator's own attempts with a patch, and reference fixes of the curator's public tasks,
+    for the official grader (swegemma verify_task) to rerun on this PC. An attempt without a patch
+    is graded here and now: not resolved, as in the organiser's metric.
+
+    Strangers' code never runs on this PC (security review A1): their attempts and tasks are not
+    queued here at all. Their competition-task attempts go to the cloud batch (cloudgrade.py).
 
     The curator's own contribution was graded by the official grader when it ran. Only a fixed
     sample of `curator_sample` of its attempts, and as many reference fixes of its tasks, is
     queued; the others keep their recorded grade and are never read here."""
     con = db()
     curator = (pack.CURATOR_KAGGLE if curator is None else curator).strip().lower()
+    n_cloud = 0
     eligible = "(a.duplicate_of IS NULL OR a.collision IS NOT NULL)"
     own_attempts = hash_sample([k for (k,) in con.execute(
         "SELECT a.key FROM attempts a JOIN contributions c ON c.key=a.contribution "
@@ -857,8 +991,14 @@ def regrade_queue(out: Path, curator: str | None = None, curator_sample: int = C
                 "SELECT a.key, a.instance_id, a.repo, a.competition_task, a.files, c.owner FROM attempts a "
                 "JOIN contributions c ON c.key=a.contribution "
                 f"WHERE a.regrade_resolved IS NULL AND {eligible}").fetchall():
-            if owner == curator and key not in own_attempts:
+            if owner != curator:
+                n_cloud += 1
+                continue
+            if key not in own_attempts:
                 n_kept += 1
+                continue
+            if not cloudgrade.valid_id(iid):
+                con.execute("UPDATE attempts SET regrade_note=? WHERE key=?", (cloudgrade.REASONS["invalid_id"], key))
                 continue
             patch = json.loads(files or "{}").get("patch")
             try:
@@ -876,7 +1016,7 @@ def regrade_queue(out: Path, curator: str | None = None, curator_sample: int = C
         for key, iid, repo, row_path, owner in con.execute(
                 "SELECT t.key, t.instance_id, t.repo, t.row_path, c.owner FROM tasks t JOIN contributions c "
                 "ON c.key=t.contribution WHERE t.reference_resolved IS NULL AND c.bucket='public'").fetchall():
-            if owner == curator and key not in own_tasks:
+            if owner != curator or key not in own_tasks or not cloudgrade.valid_id(iid):
                 continue
             if row_path not in rows_by_file:
                 rows_by_file[row_path] = {r.get("instance_id"): r for r in pack.iter_jsonl(Path(row_path))
@@ -895,23 +1035,33 @@ def regrade_queue(out: Path, curator: str | None = None, curator_sample: int = C
     print(f"{n} attempts and {n_ref} reference fixes queued in {out}; {n_empty} attempts without a patch "
           "recorded as not resolved. Grade the queue with the competition grader, then run regrade-import.")
     if n_kept:
-        print(f"{n_kept} attempts of the curator ({curator}) outside the regrade sample of {curator_sample} "
+        print(f"{n_kept} attempts of the curator outside the regrade sample of {curator_sample} "
               "keep their recorded grade.")
+    if n_cloud:
+        print(f"{n_cloud} attempts of other contributors are not graded on this PC; competition-task "
+              "attempts go to the cloud batch (cloudgrade.py).")
 
 
 def regrade_import(path: Path):
+    """Record the local grader's results. The note becomes a fixed reason text (review A5): free
+    text from a grading run never reaches the store or an export."""
     con = db()
     n = 0
     for row in pack.iter_jsonl(path):
-        if not isinstance(row, dict) or not row.get("attempt_key"):
+        if not isinstance(row, dict) or not isinstance(row.get("attempt_key"), str):
             continue
-        val = None if row.get("resolved") is None else int(bool(row["resolved"]))
+        resolved = row.get("resolved") if row.get("resolved") in (True, False) else None
+        reason = row.get("reason")
+        if not cloudgrade.RG.reason_fits(resolved, reason):
+            reason = cloudgrade.RG.reason_code(resolved, row.get("note"))
+        val = None if resolved is None else int(resolved)
         key = row["attempt_key"]
         if key.startswith("task:"):
             con.execute("UPDATE tasks SET reference_resolved=?, reference_note=? WHERE key=?",
-                        (val, row.get("note"), key[len("task:"):]))
+                        (val, cloudgrade.REASONS[reason], key[len("task:"):]))
         else:
-            con.execute("UPDATE attempts SET regrade_resolved=?, regrade_note=? WHERE key=?", (val, row.get("note"), key))
+            con.execute("UPDATE attempts SET regrade_resolved=?, regrade_note=? WHERE key=?",
+                        (val, cloudgrade.REASONS[reason], key))
         n += 1
     con.commit()
     print(f"{n} regrade results recorded.")
@@ -1208,16 +1358,24 @@ def export(out: Path, shard_mb: int = 200, snapshots: bool = True):
                 n_shard += 1
                 shard_size = 0
             rec = {"attempt_key": a["key"],
-                   "trace": pack.read_json(Path(files["trace"])) if files.get("trace") else None,
+                   "trace": _read_trace(Path(files["trace"])) if files.get("trace") else None,
                    "patch": Path(files["patch"]).read_text(encoding="utf-8", errors="replace")
                    if files.get("patch") else None,
                    "test_output": Path(files["test_output"]).read_text(encoding="utf-8", errors="replace")
                    if files.get("test_output") else None}
-            line = json.dumps(rec, ensure_ascii=False)
+            try:
+                line = json.dumps(rec, ensure_ascii=False)
+            except (RecursionError, ValueError):  # a trace nested too deeply: ship the rest (review C7)
+                line = json.dumps(dict(rec, trace=None), ensure_ascii=False)
             shard.write(line + "\n")
             shard_size += len(line)
             a["trajectory_shard"] = f"data/trajectories-{n_shard - 1:05d}.jsonl.gz"
-            a["resolved_final"] = a["regrade_resolved"] if a["regrade_resolved"] is not None else a["resolved"]
+            # Only the curator's own recorded grades stand in for a regrade; a stranger's own claim never
+            # becomes the final grade (attack-path review C3). Grading notes stay out of every export.
+            own = a["contribution"].split(":", 1)[0] == pack.CURATOR_KAGGLE
+            a["resolved_final"] = (a["regrade_resolved"] if a["regrade_resolved"] is not None
+                                   else a["resolved"] if own else None)
+            a.pop("regrade_note", None)
             att_out.write(json.dumps(a, ensure_ascii=False) + "\n")
             n_att += 1
         att_out.close()
@@ -1274,7 +1432,9 @@ def export(out: Path, shard_mb: int = 200, snapshots: bool = True):
 
 
 def write_card(base: Path, bucket: str, contribs, n_att: int, n_tasks: int, n_shard: int):
-    names = sorted({c["credit_name"] or c["kaggle_username"] or "anonymous" for c in contribs})
+    names = sorted({recognition.md_escape(recognition.clean(c["credit_name"] or c["kaggle_username"],
+                                                            recognition.NAME_MAX) or "anonymous")
+                    for c in contribs})
     card = f"""---
 license: cc-by-4.0
 pretty_name: Gemma 4 agent community dataset
@@ -1342,6 +1502,7 @@ def main(argv=None):
     i = sub.add_parser("ingest")
     i.add_argument("dirs", nargs="*")
     i.add_argument("--local-owner", help="Kaggle username for local test folders that fetch did not download")
+    i.add_argument("--dirs-file", help="a file with one folder per line (pipeline.py: names stay out of the log)")
     rc = sub.add_parser("resolve-collision")
     rc.add_argument("fingerprint")
     rc.add_argument("--keep", required=True, help="the owner who keeps the attempt, or none")
@@ -1374,7 +1535,7 @@ def main(argv=None):
         fetch(Limits(args.max_dataset_gb, args.max_unpacked_gb, args.max_ratio, args.max_files, args.min_free_gb),
               args.allow_large)
     elif args.cmd == "ingest":
-        ingest(args.dirs, args.local_owner)
+        ingest(args.dirs, args.local_owner, args.dirs_file)
     elif args.cmd == "resolve-collision":
         resolve_collision(args.fingerprint, args.keep, args.note)
     elif args.cmd == "regrade-queue":

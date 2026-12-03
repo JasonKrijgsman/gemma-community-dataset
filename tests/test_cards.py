@@ -380,8 +380,9 @@ class Preview(unittest.TestCase):
         self.assertNotIn("note", [g.get("data-stat") for g in root.iter(SVG + "g")])
 
     def test_write_preview_files(self):
-        saved = os.environ.get("CHROME_PATH")
+        saved = {k: os.environ.get(k) for k in ("CHROME_PATH", "GEMMA_RESVG")}
         os.environ["CHROME_PATH"] = "none"
+        os.environ["GEMMA_RESVG"] = "none"
         try:
             with tempfile.TemporaryDirectory() as d:
                 made = cards.write_preview(Path(d) / "preview", preview_rows(), {"credit_name": "Ada"})
@@ -389,12 +390,15 @@ class Preview(unittest.TestCase):
                 for p in made:
                     self.assertIn(cards.PREVIEW.upper(), said(parse(p.read_text(encoding="utf-8"))))
         finally:
-            if saved is None:
-                os.environ.pop("CHROME_PATH", None)
-            else:
-                os.environ["CHROME_PATH"] = saved
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
-    @unittest.skipUnless(os.environ.get("CHROME_PATH") is None and cards.find_chrome(), "headless Chrome not available")
+    @unittest.skipUnless(os.environ.get("CHROME_PATH") is None and os.environ.get("GEMMA_RESVG") is None
+                         and (cards.find_resvg(search_path=True) or cards.find_chrome()),
+                         "neither resvg nor headless Chrome available")
     def test_write_preview_png(self):
         with tempfile.TemporaryDirectory() as d:
             made = cards.write_preview(Path(d), preview_rows(), {"credit_name": "Ada"})

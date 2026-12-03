@@ -46,3 +46,24 @@ Verdict: not ready for a first release; one problem was live.
 - `PRIVACY.md` written; false "nothing leaves your machine" wording fixed in README and guide.
 - Tone note and old account name removed; rules for agents added to AGENTS.md.
 - Competition keys removed from the code (implementer running at the time of writing).
+
+## Attack-path review under the Cyber Verification Program (defensive), same day
+
+An Opus 5.5 review, run as authorized defensive work on Jason's own systems, mapped every place
+attacker bytes touch the home PC, the cloud, the accounts and the AI agents, and built attack
+chains (proofs local only: `C:\Users\jason\AppData\Local\Temp\cvp-review-emlfs1tg\scripts\`).
+Verdict: no network path between home and grading VMs, plus a separate low-quota project with a
+narrow principal.
+
+| # | Chain | Status | Control |
+| --- | --- | --- | --- |
+| C1 | Supply chain through Jason's push rights (an injected agent with Bash pushes a changed pack.py) | Confirmed: no pin or hash; pack.py runs any cards.py beside it | Pinned release with SHA-256, branch protection, no push-capable key within agent reach |
+| C2 | gcloud owner login on the home PC: any foothold spends A100 quota (about USD 200 an hour) | Confirmed: owner; default compute account has Editor; firewall allows SSH and RDP from anywhere; project-wide SSH keys; no budget visible | Separate project, narrow principal, owner login off the home PC; gemma-l4 GPU quota 0 |
+| C3 | Results file rewrites any attempt's grade and puts free text into the public release | Confirmed | Indexes plus enums only; reject unknown indexes; no notes in exports |
+| C4 | A contributor's name runs JavaScript in headless Chrome at home | Proved; Chrome also inherited the Kaggle token | Escape quotes; Chrome with a dead proxy and a token-free environment; since 3 Dec 2026 the curator's PNGs come from resvg (no script engine, nothing loaded but fonts) |
+| C5 | Prompt injection: file names, usernames and pytest lines reach logs that agents read | Confirmed | Fixed reason codes plus hashes in logs; hook blocking outward commands |
+| C6 | Escape reach: runsc not enforced; metadata DNS exfil; allow-internal rule; SSH client exposure | Partly confirmed | Default runtime runsc plus a guard check; DNS policy; custom VPC; no SSH |
+| C7 | One deeply nested JSON stops ingest for everyone; private ids unvalidated | Confirmed | Catch per bucket; id regex in both buckets |
+| C8 | Windows names in archives (alternate data streams, trailing dots, case collisions) | Confirmed | Refuse such members |
+| C9 | Leaked keys reachable by SHA after the force push; the local backup branch holds them | Plausible | GitHub Support purge or a recreated repo; backup out of git |
+| C10 | Plain-text Hugging Face token; approval binds a hash while publish runs elsewhere; sybil accounts | Confirmed / plausible | Token scoped to one repo and logged out between releases |

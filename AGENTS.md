@@ -35,6 +35,18 @@ Read `C:/Users/jason/CodingProjects/writing-rules.md` before writing for Jason.
   `tasks.jsonl` (`scan --competition-tasks`, or `GEMMA_COMPETITION_TASKS`); the repo stores none, and without the list build keeps everything private and check refuses a public bucket.
 - Agent patches and task rows are never altered, so they still apply. Logs and traces are
   cleaned of secrets, home paths, e-mail addresses, public IPs and user and host names.
+- Contributed text enters SVG and HTML only through `cards.esc` (it escapes `& < > " '`), after
+  `clean` (no control or direction characters, at most 120 characters). The curator's PNG copies
+  (recognition.py, pipeline.py) are drawn only by resvg through `cards.run_resvg`, which has no
+  script engine: `cards.safe_svg` first removes anything that could load a file or URL, and only
+  the Manrope font files load. Without resvg or Manrope there is no PNG, never a Chrome fallback.
+  Version, digest and install path: `docs/operations.md`, "Card pictures". Contributors' preview
+  cards and the forum collage may still use headless Chrome, only through `cards.run_chrome`: a
+  token-free environment built from scratch, every connection sent to a dead proxy, a throwaway
+  profile, the sandbox on. `recognition.py` needs `cards.py` beside it (security review C4).
+- `collect.safe_extract` refuses archive members with Windows name tricks (colon, trailing dot or
+  space, reserved device names, control characters, backslash, case collisions). Refusals log a
+  reason code and a short hash of the name, never the name (security review C8).
 
 ## Where the data lives (Jason's decision, 3 December 2026)
 
@@ -85,11 +97,25 @@ Reviews and their fix plan: `docs/review-2026-12-03.md`.
   is a known harness change (swegemma 0.2.7 against 0.2.11). Still open: tasks whose seal needs
   the offline network fixture (8 of 129 competition tasks) or splits a task over two
   environments (2) come back null.
-  `regrade-queue` sends only a fixed sample of 300 of the curator's own attempts (and 300
-  reference fixes of his tasks); the rest keep their recorded grade (`docs/operations.md`).
-- Regrading runs strangers' code. The container hardening, fetch's size limits, the block
-  list, what risk remains and what to do about a malicious upload: `docs/operations.md`,
-  "Strangers' code". Keep it fail-closed: a setting that cannot be applied means no grade.
+  `regrade-queue` queues only the curator's own work: a fixed sample of 300 of his attempts (and
+  300 reference fixes of his tasks); the rest keep their recorded grade (`docs/operations.md`).
+- Strangers' code never runs on Kernreactor. Their competition-task attempts are graded by
+  `cloudgrade.py` (pipeline step `grade-cloud`) on throwaway VMs in the separate project
+  `gemma-community-grader`: input in instance metadata, results in guest attributes, no network
+  path, gVisor as Docker's default runtime, one contributor per VM, a 2-hour DELETE lifetime.
+  Results carry only item indexes and fixed reason codes; anything else is rejected whole. Status
+  3 Dec 2026: built and tested offline; Jason still has to approve and create the project
+  (`tools/vm/create-project.ps1`), then `tools/vm/first-run.ps1` builds the image and runs the
+  test batch. Off until `cloud-grading.json` in the root says `"enabled": true`. Contributors'
+  own tasks (they need snapshots) are not graded in the cloud yet. Details and costs:
+  `docs/operations.md`, "Cloud grading".
+- Cloud fixes carry `regrade_kind: cloud-unverified-screened` and never count as rare or
+  hardest until the curator read the patch (`cloudgrade.py claims`, then `confirm-fix`).
+- Log lines, summaries and verdicts name contributions by short hashes and fixed codes only
+  (attack-path review C5); `cloudgrade.py tag OWNER/SLUG` gives the hash.
+- The container hardening, fetch's size limits, the block list, what risk remains and what to
+  do about a malicious upload: `docs/operations.md`, "Strangers' code". Keep it fail-closed: a
+  setting that cannot be applied means no grade.
 
 ## Rules
 

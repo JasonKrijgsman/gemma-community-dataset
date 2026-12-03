@@ -26,7 +26,8 @@ log = open(os.path.join(here, "kaggle-calls.txt"), "a")
 log.write(" ".join(sys.argv[1:]) + "\n"); log.close()
 a = sys.argv[1:]
 if a[:2] == ["datasets", "download"]:
-    print("token seen: " + os.environ.get("KAGGLE_API_TOKEN", ""))
+    print("token seen: " + os.environ.get("KAGGLE_API_TOKEN", ""))  # fetch keeps CLI output out of the log
+    open(os.path.join(here, "kaggle-env.txt"), "a").write("token seen: " + os.environ.get("KAGGLE_API_TOKEN", "") + "\n")
 if cfg.get("fail"):
     sys.exit(3)
 if a[:2] == ["datasets", "list"]:
@@ -162,6 +163,11 @@ class PipelineTest(unittest.TestCase):
         self.assertFalse(list((self.root / "release").glob("*.partial*")))
 
     def test_failure_stops_cleanly(self):
+        # Only the curator's own attempts are graded on this PC, so the curator contributes here.
+        slug = f"{pack.COLLECTION}-private"[:50]
+        make_download(self.src, pack.CURATOR_KAGGLE, slug)
+        self.cfg["refs"][f"{pack.CURATOR_KAGGLE}/{slug}"] = "2026-12-01 10:00:00"
+        self.write_cfg()
         pack.write_json(self.root / "regrade-stub.json", {"fail": True})
         self.assertEqual(self.daily(), 1)
         s = self.summaries()[-1]
@@ -182,8 +188,11 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(self.daily(), 0)
         s = self.summaries()[-1]
         self.assertEqual(len(s["refused_downloads"]), 1)
-        self.assertIn(ada, s["refused_downloads"][0])
-        self.assertIn("--allow-large", s["refused_downloads"][0])
+        # The summary names the dataset by a short hash and a fixed code, never by its ref (review C5).
+        self.assertEqual(s["refused_downloads"][0], f"dataset {pipeline.cloudgrade.short_tag(ada)}: dataset-too-large")
+        self.assertNotIn("ada", json.dumps(s))
+        refused = [json.loads(x) for x in (self.root / "inbox" / "refused.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(refused[-1]["ref"], ada)  # the curator-only file maps the hash back
         self.assertTrue(s["verdict"].startswith("PASS (1 download(s) refused"), s["verdict"])
         self.assertIn("refused", (self.root / "logs" / "last-verdict.txt").read_text())
         self.assertTrue((self.root / "reports" / "bo" / "report.md").is_file())
@@ -194,10 +203,18 @@ class PipelineTest(unittest.TestCase):
 
     def test_token_never_reaches_the_logs(self):
         self.daily()
-        self.assertIn("token seen", (self.root / "logs").joinpath(
-            next(p.name for p in (self.root / "logs").glob("*.log"))).read_text(encoding="utf-8"))
+        self.assertIn(FAKE_TOKEN, (self.stubs / "kaggle-env.txt").read_text())  # the Kaggle call had it
         for p in (self.root / "logs").iterdir():
             self.assertNotIn(FAKE_TOKEN, p.read_text(encoding="utf-8"), p.name)
+            self.assertNotIn("token seen", p.read_text(encoding="utf-8"), p.name)  # CLI output stays out
+
+    def test_contributed_names_stay_out_of_logs_and_summaries(self):
+        """Attack-path review C5: owners, slugs and folder names never reach a log, summary or verdict."""
+        self.daily()
+        for p in list((self.root / "logs").iterdir()):
+            text = p.read_text(encoding="utf-8")
+            for name in ("ada", "bo__", "/bo", "Ada"):
+                self.assertNotIn(name, text.replace(str(self.root), "ROOT"), (p.name, name))
 
     def test_regrade_child_gets_no_token(self):
         env = pipeline.child_env(False)
@@ -218,6 +235,7 @@ class DeliverTest(PipelineTest):
     test_failure_stops_cleanly = None
     test_a_refused_download_is_in_the_summary_and_the_rest_goes_on = None
     test_token_never_reaches_the_logs = None
+    test_contributed_names_stay_out_of_logs_and_summaries = None
     test_regrade_child_gets_no_token = None
     test_wsl_paths = None
 

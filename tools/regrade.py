@@ -66,6 +66,15 @@ outside a short list (so no host folder, volume, device or Docker socket can be 
 refuses privileged exec, inspects each container before it starts, and stops a container
 whose own files grow past `--max-container-disk-gb` (default 10). When any of this cannot be
 applied or checked, the attempt is not graded: `resolved: null` with a note.
+
+Cloud grading (tools/vm/grader_vm.py) adds three settings. `--runtime runsc` gives every
+container the gVisor runtime and checks HostConfig.Runtime before it starts; the run refuses
+to start when Docker has no such runtime. `--no-source-wheels` ignores wheel folders found beside
+task sources, so only `--wheels` and seal wheel folders (the curator's own) are used.
+`--worker-memory-gb` caps each worker's address space.
+
+Every output line carries `reason`, one of the fixed codes in REASONS. Notes stay in this
+file's output only; importers keep the fixed reason text, never the note.
 """
 from __future__ import annotations
 
@@ -105,9 +114,85 @@ ULIMITS = {"nofile": (8192, 8192), "nproc": (1024, 1024), "fsize": (1 << 30, 1 <
 DISK_CAP_GB = 10.0
 DISK_POLL_SECONDS = 1.0
 # The only container options the organiser's libraries pass (swegemma and adk_eval_core). Anything
-# else (volumes, mounts, devices, privileged, host namespaces, capabilities) is refused.
+# else (volumes, mounts, devices, privileged, host namespaces, capabilities, runtime) is refused.
 ALLOWED_CREATE = {"command", "detach", "network_mode", "network_disabled", "mem_limit", "cpu_period",
                   "cpu_quota", "working_dir", "environment", "tty", "labels", "name", "stdin_open"}
+
+# Task ids reach file names (snapshots, wheel folders). Review finding A5.
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
+
+# The only reasons a grade may carry outside this file. Each code fixes the verdict.
+REASONS = {
+    "resolved": "resolved",
+    "not_resolved": "not resolved: the task's tests fail with the patch",
+    "patch_does_not_apply": "not resolved: the agent patch does not apply",
+    "test_patch_does_not_apply": "not resolved: the test patch does not apply after the agent patch",
+    "empty_patch": "not resolved: empty patch, as in the organiser's metric",
+    "patch_screened": "not graded: the patch uses an exit, test-runner or import trick (screened)",
+    "invalid_id": "not graded: the task id has characters outside letters, digits, dot, dash and underscore",
+    "unknown_task": "not graded: the task is unknown, ambiguous or for another repository",
+    "missing_patch": "not graded: the patch file is missing",
+    "patch_not_utf8": "not graded: the patch is not UTF-8 text",
+    "input_too_large": "not graded: the patch is above the size limit",
+    "missing_snapshot": "not graded: the repository snapshot is missing",
+    "seal_unsupported": "not graded: the task's verified grading environment is not supported here",
+    "no_test_spec": "not graded: the task has no test specification",
+    "environment_broken": "not graded: the task's own reference fix does not pass either",
+    "environment_setup_failed": "not graded: the grading environment could not be set up",
+    "time_limit": "not graded: the tests or the grader hit the time limit",
+    "hardening_failed": "not graded: a container safety setting could not be applied or checked",
+    "grader_error": "not graded: the grader failed",
+    "batch_deadline": "not graded: the cloud batch ended before this attempt",
+    "vm_failed": "not graded: the cloud batch failed",
+}
+TRUE_REASONS = frozenset({"resolved"})
+FALSE_REASONS = frozenset({"not_resolved", "patch_does_not_apply", "test_patch_does_not_apply", "empty_patch"})
+NULL_REASONS = frozenset(REASONS) - TRUE_REASONS - FALSE_REASONS
+_NOTE_REASONS = (  # for unknown verdicts, first match wins
+    (r"^not graded: (container hardening|no grading container)", "hardening_failed"),
+    (r"^patch file not found", "missing_patch"),
+    (r"^patch is not UTF-8", "patch_not_utf8"),
+    (r"^invalid task id", "invalid_id"),
+    (r"^(unknown task|ambiguous task|task row rejected|task \S+ found, but for another repository)", "unknown_task"),
+    (r"^snapshot ", "missing_snapshot"),
+    (r"^(grading environment not verified|seal )", "seal_unsupported"),
+    (r"^task has no test specification", "no_test_spec"),
+    (r"^environment broken", "environment_broken"),
+    (r"^environment setup failed", "environment_setup_failed"),
+    (r"^(pytest stopped at the time limit|grader timed out)", "time_limit"),
+)
+
+
+def reason_code(resolved, note) -> str:
+    """The fixed reason for a verdict and its note. The verdict decides the family."""
+    note = str(note or "")
+    if resolved is True:
+        return "resolved"
+    if resolved is False:
+        if note.startswith("not resolved: the agent patch does not apply"):
+            return "patch_does_not_apply"
+        if note.startswith("not resolved: the test patch does not apply"):
+            return "test_patch_does_not_apply"
+        if note.startswith(("empty patch", "no patch")):
+            return "empty_patch"
+        return "not_resolved"
+    for pattern, code in _NOTE_REASONS:
+        if re.search(pattern, note):
+            return code
+    return "grader_error"
+
+
+def reason_fits(resolved, code) -> bool:
+    """True when a reason code belongs to the verdict."""
+    if resolved is True:
+        return code in TRUE_REASONS
+    if resolved is False:
+        return code in FALSE_REASONS
+    return resolved is None and code in NULL_REASONS
+
+
+def valid_id(value) -> bool:
+    return isinstance(value, str) and bool(ID_RE.match(value))
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -149,14 +234,26 @@ def has_wheels(folder: Path) -> bool:
         return False
 
 
-def iter_jsonl(path: Path):
-    with open(path, encoding="utf-8") as f:
+def iter_jsonl(path: Path, strict: bool = True, skipped: list = None):
+    """JSON lines. strict: a bad line stops the run (the curator's own queue). Not strict: bad
+    lines, lines that are not objects and too deeply nested lines are skipped and counted."""
+    with open(path, encoding="utf-8", errors="strict" if strict else "replace") as f:
         for n, line in enumerate(f, 1):
-            if line.strip():
-                try:
-                    yield json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise SystemExit(f"{path}:{n}: not JSON ({exc})")
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError) as exc:
+                if strict:
+                    raise SystemExit(f"{path}:{n}: not JSON ({type(exc).__name__})")
+                if skipped is not None:
+                    skipped.append(n)
+                continue
+            if not strict and not isinstance(row, dict):
+                if skipped is not None:
+                    skipped.append(n)
+                continue
+            yield row
 
 
 def atomic_json(path: Path, value) -> None:
@@ -195,17 +292,20 @@ def snapshot_present(folder: Path, iid: str, repo: str) -> bool:
 class TaskIndex:
     """instance_id -> candidate task rows from every source, with their snapshot and wheel folders."""
 
-    def __init__(self, sources, extra_snapshots, default_wheels):
+    def __init__(self, sources, extra_snapshots, default_wheels, source_wheels=True):
         self.rows = {}
         self.extra_snapshots = [local_path(p) for p in extra_snapshots]
         self.default_wheels = local_path(default_wheels) if default_wheels else None
+        self.source_wheels = source_wheels
         self.files = []
+        self.skipped = []  # bad lines and rows with an invalid id: skipped, never a stop (A4)
         for source in sources:
             for tf in find_task_files(local_path(source)):
                 self.files.append(tf)
-                for row in iter_jsonl(tf):
+                for row in iter_jsonl(tf, strict=False, skipped=self.skipped):
                     iid = row.get("instance_id")
-                    if not iid:
+                    if not valid_id(iid):
+                        self.skipped.append(str(tf))
                         continue
                     raw = json.dumps(row, sort_keys=True, ensure_ascii=False)
                     self.rows.setdefault(iid, []).append({"row": row, "row_sha256": sha_bytes(raw.encode()),
@@ -235,9 +335,11 @@ class TaskIndex:
 
     def wheels_for(self, cand, snapshots):
         iid, folder = cand["row"]["instance_id"], cand["tasks_file"].parent
-        order = [folder / "wheels" / iid, folder / "wheels", folder / "sandbox" / "wheels"]
-        if snapshots is not None:
-            order += [snapshots.parent / "wheels" / iid, snapshots.parent / "wheels"]
+        order = []
+        if self.source_wheels:  # off for strangers' task sources: wheels only from the curator (A8)
+            order = [folder / "wheels" / iid, folder / "wheels", folder / "sandbox" / "wheels"]
+            if snapshots is not None:
+                order += [snapshots.parent / "wheels" / iid, snapshots.parent / "wheels"]
         if self.default_wheels:
             order += [self.default_wheels / iid, self.default_wheels]
         return next((d for d in order if has_wheels(d)), None)
@@ -299,6 +401,8 @@ def default_seal_root():
 
 def plan_attempt(line, index, seals, args):
     """A grading job for one queue line, or a finished result."""
+    if not valid_id(line.get("instance_id")):
+        return None, null("invalid task id")
     patch_path = local_path(line.get("patch_path") or "")
     if not line.get("patch_path") or not patch_path.is_file():
         return None, null(f"patch file not found: {line.get('patch_path')}")
@@ -360,6 +464,7 @@ class Runner:
                 "task_file": str(d / "task.jsonl"), "tmp": str(tmp), "sandbox_dir": str(self.args.sandbox_dir),
                 "submission_dir": str(self.args.submission_dir),
                 "disk_cap_gb": getattr(self.args, "max_container_disk_gb", DISK_CAP_GB),
+                "runtime": getattr(self.args, "runtime", None),
                 "patch": str(d / "reference.patch") if reference else job["patch"]}
         for stale in ("result.json", "test.log", "containers.txt"):
             (d / stale).unlink(missing_ok=True)
@@ -368,9 +473,10 @@ class Runner:
         env.update(OFFLINE_ENV, TMPDIR=str(tmp), KAGGLE_SANDBOX_DIR=str(self.args.sandbox_dir))
         cmd = [str(self.args.python), "-B", str(Path(__file__).resolve()), "--worker", str(d / "job.json")]
         began = time.monotonic()
+        limit = worker_limit(getattr(self.args, "worker_memory_gb", 0))
         with open(d / "worker.log", "w") as log:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                    env=env, cwd=str(d), start_new_session=True)
+                                    env=env, cwd=str(d), start_new_session=True, preexec_fn=limit)
             try:
                 code = proc.wait(timeout=self.args.worker_timeout)
                 timed_out = False
@@ -391,6 +497,33 @@ class Runner:
             result["note"] = result.get("note", "") + "; container cleanup could not be verified"
         result["seconds"] = seconds
         return result
+
+
+def worker_limit(memory_gb):
+    """A preexec function that caps a worker's address space (A8), or None. Linux only: an
+    unbounded test output read into the worker then ends that worker, never the machine."""
+    if not memory_gb or os.name != "posix":
+        return None
+    size = int(float(memory_gb) * 2 ** 30)
+
+    def apply():
+        import resource
+        resource.setrlimit(resource.RLIMIT_AS, (size, size))
+    return apply
+
+
+def runtime_problem(runtime, run=subprocess.run):
+    """Why Docker cannot give containers this runtime, or None. Fail closed: no runtime list, no run."""
+    res = run(["docker", "info", "--format", "{{json .Runtimes}}"], capture_output=True, text=True)
+    if res.returncode != 0:
+        return "docker info failed"
+    try:
+        runtimes = json.loads(res.stdout or "null")
+    except ValueError:
+        return "docker info gave no runtime list"
+    if not isinstance(runtimes, dict) or runtime not in runtimes:
+        return f"Docker has no runtime named {runtime}"
+    return None
 
 
 def remove_owned_containers(owner):
@@ -416,6 +549,10 @@ def preflight(args):
         raise SystemExit(f"grading image {args.image} is not present in the local Docker daemon")
     if args.image.startswith("sha256:") and res.stdout.strip() != args.image:
         raise SystemExit(f"image {args.image} resolves to {res.stdout.strip()}")
+    if getattr(args, "runtime", None):
+        problem = runtime_problem(args.runtime)
+        if problem:
+            raise SystemExit(f"{problem}; nothing is graded without it")
     probe = subprocess.run([str(args.python), "-B", "-c",
                             "import importlib.metadata as m, swegemma.harness.verification, adk_submission, docker; "
                             "print(m.version('swegemma'), m.version('adk_submission'))"],
@@ -440,8 +577,9 @@ def image_present(image, cache):
 
 
 def output_line(key, result, test_sha):
-    return {"attempt_key": key, "resolved": result.get("resolved"), "note": result.get("note", ""),
-            "test_log_sha256": test_sha, "seconds": result.get("seconds")}
+    resolved = result.get("resolved")
+    return {"attempt_key": key, "resolved": resolved, "reason": reason_code(resolved, result.get("note")),
+            "note": result.get("note", ""), "test_log_sha256": test_sha, "seconds": result.get("seconds")}
 
 
 def main_controller(args):
@@ -453,14 +591,15 @@ def main_controller(args):
     else:
         seal_root = None if args.seal_root.lower() == "none" else local_path(args.seal_root)
     seals = Seals(seal_root) if seal_root and (seal_root / "seal-specs").is_dir() else None
-    index = TaskIndex(args.tasks, args.snapshots, args.wheels)
+    index = TaskIndex(args.tasks, args.snapshots, args.wheels, source_wheels=not args.no_source_wheels)
     queue = list(iter_jsonl(local_path(args.queue)))
     done = set()  # keys with a true or false verdict in OUT; unknowns are tried again
     if args.out.exists() and not args.redo:
         done = {r.get("attempt_key") for r in iter_jsonl(args.out) if r.get("resolved") is not None}
     grader = f"swegemma {versions[0]}" if versions else "swegemma (not checked)"
-    print(f"{len(queue)} queued, {len(done)} already in {args.out}; {len(index.files)} task files; "
-          f"seal: {seal_root if seals else 'none'}; grader: {grader}", flush=True)
+    print(f"{len(queue)} queued, {len(done)} already in {args.out}; {len(index.files)} task files, "
+          f"{len(index.skipped)} bad task lines skipped; seal: {seal_root if seals else 'none'}; grader: {grader}; "
+          f"runtime: {args.runtime or 'default'}", flush=True)
     runner = Runner(args)
     out_lock = threading.Lock()
     images = {}
@@ -474,8 +613,9 @@ def main_controller(args):
         with out_lock:
             with open(args.out, "a", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(line, ensure_ascii=False) + "\n")
-        print(json.dumps({"key": key, "resolved": line["resolved"], "seconds": line["seconds"],
-                          "note": line["note"][:160]}), flush=True)
+        # Progress shows a key hash and the fixed reason: no contributed text reaches a log.
+        print(json.dumps({"key": sha_bytes(key.encode())[:10], "resolved": line["resolved"],
+                          "reason": line["reason"], "seconds": line["seconds"]}), flush=True)
 
     jobs = []
     for line in queue:
@@ -487,7 +627,8 @@ def main_controller(args):
             job, result = None, null(f"grading image {job['image']} is not present in the local Docker daemon")
         if job is None:
             if args.plan_only:
-                print(json.dumps({"key": key, "planned": False, **result}), flush=True)
+                print(json.dumps({"key": key, "planned": False,
+                                  "reason": reason_code(result.get("resolved"), result.get("note"))}), flush=True)
             else:
                 write(key, {**result, "seconds": 0.0})
             continue
@@ -602,8 +743,10 @@ class ContainerGuard:
     Docker applied them before the container starts, and stops a container whose own files grow
     past the disk cap. Every refusal is kept in `problems`; the worker then grades nothing."""
 
-    def __init__(self, owner, record=None, cap_add=CAP_ADD, disk_cap_gb=DISK_CAP_GB, poll=DISK_POLL_SECONDS):
+    def __init__(self, owner, record=None, cap_add=CAP_ADD, disk_cap_gb=DISK_CAP_GB, poll=DISK_POLL_SECONDS,
+                 runtime=None):
         self.owner, self.record = owner, record
+        self.runtime = runtime or None  # e.g. runsc (gVisor): added to every container and checked
         self.cap_add = _caps(cap_add)
         self.disk_cap = int(float(disk_cap_gb) * 2 ** 30)
         self.poll = poll
@@ -632,6 +775,8 @@ class ContainerGuard:
                    ulimits=[{"name": n, "soft": s, "hard": h} for n, (s, h) in ULIMITS.items()])
         if self.cap_add:
             out["cap_add"] = list(self.cap_add)
+        if self.runtime:
+            out["runtime"] = self.runtime
         return out
 
     def host_config_problems(self, hc, volumes=None, network_disabled=False) -> list:
@@ -651,6 +796,8 @@ class ContainerGuard:
         got = {u.get("Name"): (u.get("Soft"), u.get("Hard")) for u in hc.get("Ulimits") or [] if isinstance(u, dict)}
         if got != ULIMITS:
             p.append(f"ulimits are {got}, not {ULIMITS}")
+        if self.runtime and hc.get("Runtime") != self.runtime:
+            p.append(f"runtime is {hc.get('Runtime')!r}, not {self.runtime}")
         if hc.get("Privileged"):
             p.append("privileged")
         for key in ("Binds", "Mounts", "VolumesFrom", "Devices", "DeviceRequests", "Tmpfs", "Links"):
@@ -803,7 +950,7 @@ async def grade(job) -> dict:
     import docker.models.containers
 
     guard = ContainerGuard(job["owner"], Path(job["dir"]) / "containers.txt",
-                           disk_cap_gb=job.get("disk_cap_gb", DISK_CAP_GB))
+                           disk_cap_gb=job.get("disk_cap_gb", DISK_CAP_GB), runtime=job.get("runtime"))
     try:
         guard.install(docker.models.containers.ContainerCollection, docker.api.client.APIClient)
     except Exception as exc:  # noqa: BLE001 - no hooks, no grading
@@ -920,6 +1067,12 @@ def main(argv=None) -> int:
     p.add_argument("--min-free-gb", type=float, default=20)
     p.add_argument("--max-container-disk-gb", type=float, default=DISK_CAP_GB,
                    help=f"stop a grading container whose own files pass this size (default {DISK_CAP_GB:g})")
+    p.add_argument("--runtime", help="Docker runtime every grading container must use (runsc for gVisor); "
+                                     "the run refuses to start when Docker lacks it")
+    p.add_argument("--no-source-wheels", action="store_true",
+                   help="ignore wheel folders beside task sources; use only --wheels and seal wheels")
+    p.add_argument("--worker-memory-gb", type=float, default=0,
+                   help="address-space cap per grading worker in GB (Linux; 0: none)")
     p.add_argument("--redo", action="store_true",
                    help="grade every key again (default: skip keys with a true or false line in OUT)")
     p.add_argument("--plan-only", action="store_true", help="resolve tasks, snapshots and wheels; grade nothing")

@@ -327,7 +327,7 @@ class OutputTest(unittest.TestCase):
     def test_rare_fixes_page(self):
         text = self.text["RARE-FIXES.md"]
         self.assertIn("## Gemma 31B", text)
-        self.assertIn(r"| pub\_1 | Ada \<Example\> & Co | 1 | 12 |", text)
+        self.assertIn(r"| pub\_1 | Ada \<Example\> \& Co | 1 | 12 |", text)
         for bad in ("pub_2", "pub_3", "Krijgsman", "own_"):
             self.assertNotIn(bad, text.replace("\\_", "_"))
         self.assertNotIn("E4B", text)  # one team in that class: not compared
@@ -451,7 +451,7 @@ class OutputTest(unittest.TestCase):
             self.assertIn("FOUNDING CONTRIBUTOR", self.said(f"cards/ada-{style}.svg"))
             self.assertNotIn("FOUNDING", self.said(f"cards/{R.CURATOR_USER}-{style}.svg"))
 
-    @unittest.skipUnless(R.find_chrome(), "headless Chrome not available")
+    @unittest.skipIf(R.png_problem(), "resvg or the Manrope font file not available")
     def test_png_copies(self):
         out = Path(self.tmp.name) / "png"
         (out / "cards").mkdir(parents=True)
@@ -460,7 +460,7 @@ class OutputTest(unittest.TestCase):
         for name in ("ada", "bob"):
             (out / "badges" / f"{name}.svg").write_text(self.text["badges/ada.svg"], encoding="utf-8")
         items = [(out / "cards" / "ada.svg", 1), (out / "badges" / "ada.svg", 2), (out / "badges" / "bob.svg", 2)]
-        self.assertEqual(R.write_pngs(items, R.find_chrome()), 3)
+        self.assertEqual(R.write_pngs(items, R.find_resvg()), 3)
         self.assertEqual(R.png_size(out / "cards" / "ada.png"), (1200, 630))
         w = int(re.search(r'width="(\d+)"', self.text["badges/ada.svg"]).group(1))
         self.assertEqual(R.png_size(out / "badges" / "bob.png"), (2 * w, 40))

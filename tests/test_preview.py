@@ -52,7 +52,9 @@ class PreviewBuildTest(unittest.TestCase):
         self.cwd = os.getcwd()
         os.chdir(self.tmp)
         self.chrome = os.environ.get("CHROME_PATH")
-        os.environ["CHROME_PATH"] = "none"  # SVG only; PNG drawing is tested in test_cards
+        self.resvg = os.environ.get("GEMMA_RESVG")
+        os.environ["CHROME_PATH"] = "none"  # SVG only; PNG drawing is tested in test_cards and test_resvg
+        os.environ["GEMMA_RESVG"] = "none"
         pack.reset_competition_extras()
         comp = self.tmp / "competition" / "tasks.jsonl"
         comp.parent.mkdir()
@@ -74,6 +76,10 @@ class PreviewBuildTest(unittest.TestCase):
             os.environ.pop("CHROME_PATH", None)
         else:
             os.environ["CHROME_PATH"] = self.chrome
+        if self.resvg is None:
+            os.environ.pop("GEMMA_RESVG", None)
+        else:
+            os.environ["GEMMA_RESVG"] = self.resvg
         shutil.rmtree(self.tmp, ignore_errors=True)
         pack.reset_competition_extras()
 

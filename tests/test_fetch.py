@@ -213,6 +213,26 @@ class FetchLimitsTest(unittest.TestCase):
         self.assertFalse((collect.INBOX / "escaped.txt").exists())
         self.assertTrue((good / "ok.txt").is_file())
 
+    def test_windows_name_tricks_refuse_the_dataset_and_keep_the_previous_copy(self):
+        cases = {"ma/stream": ([("contribution.json", b"{}"), ("contribution.json:hidden", b"x")], "colon"),
+                 "na/dot": ([("a.jsonl", b"A"), ("a.jsonl.", b"B")], "trailing-dot-or-space"),
+                 "ob/device": ([("runs/aux.json", b"x")], "reserved-name"),
+                 "pe/case": ([("Public/c.json", b"1"), ("public/c.json", b"2")], "case-collision"),
+                 "qu/ctrl": ([("a\x1b]0;x\x07.txt", b"x")], "control-character")}
+        dests = {ref: self.offer(ref, zip_bytes(dict(members))) for ref, (members, _) in cases.items()}
+        for dest in dests.values():
+            self.old_copy(dest)
+        refused = {r["ref"]: r["reason"] for r in collect.fetch()}
+        self.assertEqual(set(refused), set(cases))
+        for ref, (members, code) in cases.items():
+            with self.subTest(ref=ref):
+                bad = members[-1][0]
+                self.assertIn(f"{code} (name sha256 {collect.name_hash(bad)})", refused[ref])
+                self.assertNotIn(bad, refused[ref])
+                dest = dests[ref]
+                self.assertEqual((dest / "old.txt").read_text(encoding="utf-8"), "the previous copy")
+                self.assertFalse(dest.with_name(dest.name + ".incoming").exists())
+
     def test_a_header_that_understates_a_size_is_refused(self):
         data = bytearray(zip_bytes({"a.bin": b"y" * 5000}, zipfile.ZIP_STORED))
         cd = data.rfind(b"PK\x01\x02")
@@ -220,7 +240,9 @@ class FetchLimitsTest(unittest.TestCase):
         ref = "jo/liar"
         dest = self.offer(ref, bytes(data))
         self.old_copy(dest)
-        self.assert_refused(collect.fetch(), ref, "a.bin", dest)
+        refused = collect.fetch()  # zipfile's own CRC check or the byte count stops it
+        self.assert_refused(refused, ref, "(name sha256 " + collect.name_hash("a.bin") + ")", dest)
+        self.assertNotIn("a.bin", refused[0]["reason"])  # log lines never quote a member name
 
     def test_a_blocked_contributor_is_never_fetched_again(self):
         collect.BLOCKED.write_text("# malicious upload, 3 Dec 2026\nKa\n", encoding="utf-8")

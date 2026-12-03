@@ -288,7 +288,7 @@ class CollectTest(unittest.TestCase):
         make_bucket(self.tmp / "l", "tester", bucket="public", tasks=[task])
         collect.ingest([self.tmp / "l"], local_owner="tester")
         queue = self.tmp / "store" / "q.jsonl"
-        collect.regrade_queue(queue)
+        collect.regrade_queue(queue, curator="tester")  # only the curator's own work runs on this PC
         lines = [json.loads(x) for x in queue.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(sorted(x["attempt_key"].split("/")[-1] if not x["attempt_key"].startswith("task:")
                                 else "task" for x in lines), ["t1", "task"])
@@ -324,7 +324,8 @@ class CollectTest(unittest.TestCase):
         refs = [k for k in first if k.startswith("task:boss:")]
         self.assertEqual(len(boss), 2)
         self.assertEqual(len(refs), 2)
-        self.assertEqual(len([k for k in first if k.startswith("alice:")]), 3)  # others: every attempt
+        # Strangers' code never runs on the curator's PC (review A1): their attempts go to the cloud batch.
+        self.assertEqual([k for k in first if k.startswith("alice:")], [])
         self.assertEqual(queued(), first)  # the same sample on every run
         results = self.tmp / "store" / "r.jsonl"
         results.write_text("".join(json.dumps({"attempt_key": k, "resolved": True}) + "\n" for k in first),
