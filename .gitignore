@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+pack-plan.json
+contribution/
+inbox/
+store/
+release/
+reports/
+approvals/
+known-refs.txt
+kaggle-uploads.csv
+experiments.jsonl
+seed/

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-label="Ada Example, contributor, Gemma 4 agent community dataset">
+<title>Ada Example, contributor, Gemma 4 agent community dataset</title>
+<rect width="1200" height="630" fill="#f7f5ef"/>
+<rect x="60" y="56" width="48" height="6" fill="#c84425"/>
+<text x="60" y="100" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" letter-spacing="3" fill="#c84425">GEMMA 4 AGENT COMMUNITY DATASET</text>
+<line x1="60" y1="124" x2="1140" y2="124" stroke="#d6d2c6" stroke-width="2"/>
+<text x="60" y="200" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="76" font-weight="700" fill="#192220">Ada Example</text>
+<text x="60" y="246" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="28" fill="#192220">Contributor, Gemma 4 agent community dataset</text>
+<text x="60" y="286" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" fill="#5d6663">Example Agents</text>
+<line x1="60" y1="400" x2="1140" y2="400" stroke="#d6d2c6" stroke-width="2"/>
+<text x="60" y="440" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="700" letter-spacing="3" fill="#5d6663">ATTEMPTS</text>
+<text x="60" y="522" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="80" font-weight="700" fill="#192220">1,284</text>
+<text x="440" y="440" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="700" letter-spacing="3" fill="#5d6663">TASKS FIXED</text>
+<text x="440" y="522" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="80" font-weight="700" fill="#192220">47</text>
+<text x="820" y="440" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="700" letter-spacing="3" fill="#5d6663">RARE FIXES</text>
+<text x="820" y="522" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="80" font-weight="700" fill="#c84425">6</text>
+<line x1="60" y1="556" x2="1140" y2="556" stroke="#d6d2c6" stroke-width="2"/>
+<text x="60" y="594" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" fill="#5d6663">The dataset: 9,420 graded attempts from 31 contributors</text>
+</svg>
