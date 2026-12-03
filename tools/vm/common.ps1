@@ -66,9 +66,19 @@ function Read-CgJson([object]$Result, [string]$What) {
     if ($Result.Code -ne 0) { Stop-CgFail "$What failed: $($Result.Text)" }
     $text = $Result.Text
     if (-not $text) { return $null }
-    $first = $text.IndexOfAny([char[]]'[{')
-    if ($first -lt 0) { Stop-CgFail "$What gave no JSON" }
-    return ($text.Substring($first) | ConvertFrom-Json)
+    # stderr notes are merged into Text, and some contain brackets ("...executed as [account]",
+    # "Listed 0 items."). JSON output starts on its own line with [ or {: drop the lines before it.
+    $lines = $text -split "`n"
+    $start = -1
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $l = $lines[$i].TrimStart()
+        if ($l.StartsWith('[') -or $l.StartsWith('{')) {
+            $rest = ($lines[$i..($lines.Count - 1)] -join "`n")
+            try { return ($rest | ConvertFrom-Json) } catch { continue }
+        }
+    }
+    if ($text -match 'Listed 0 items') { return @() }
+    Stop-CgFail "$What gave no JSON"
 }
 
 function Get-CgUtc { return (Get-Date).ToUniversalTime() }

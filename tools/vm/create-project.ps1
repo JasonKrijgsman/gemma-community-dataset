@@ -52,7 +52,9 @@ param(
     [string]$Region = 'europe-west4',
     [string]$Owner = '',
     [int]$BudgetEuros = 20,
-    [switch]$DryRun
+    [switch]$DryRun,
+    # -Yes stands in for typing yes at the prompt, for a run the owner asked for in words.
+    [switch]$Yes
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
@@ -116,8 +118,14 @@ function Set-Quota([string]$QuotaId, [string]$Value, [string]$RegionName = '') {
         Invoke-RestMethod -Method Post -Uri $url -Headers $headers -ContentType 'application/json' `
             -Body ($body | ConvertTo-Json -Depth 4) | Out-Null
     } catch {
-        $detail = if ($_.ErrorDetails) { $_.ErrorDetails.Message } else { "$_" }
-        if ($detail -notmatch 'ALREADY_EXISTS|already exists') {
+        # Windows PowerShell 5.1 leaves the response body out of ErrorDetails: read it from the stream.
+        $detail = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { "$_" }
+        $resp = $_.Exception.Response
+        if ($resp) {
+            try { $detail = (New-Object IO.StreamReader($resp.GetResponseStream())).ReadToEnd() } catch { }
+        }
+        # Google answers an existing preference with HTTP 400 "... already exist for container ..."
+        if ($detail -notmatch 'ALREADY_EXISTS|already exist') {
             Stop-CgFail ("quota $QuotaId $RegionName refused: " + $detail.Substring(0, [Math]::Min(500, $detail.Length)))
         }
     } finally { $headers = $null }
@@ -139,7 +147,7 @@ try {
     Write-Host "  a EUR $BudgetEuros monthly budget with alerts; network $Network ($Range in $Region) with no route out,"
     Write-Host "  deny-all rules both ways and a dead DNS server ($DeadDns); service account $Sa with role $RoleId."
     Write-Host 'Nothing here bills by itself. Each step prints its command as it runs.'
-    if (-not $script:CgDryRun) {
+    if (-not $script:CgDryRun -and -not $Yes) {
         $answer = Read-Host 'Type yes to go on'
         if ($answer -cne 'yes') { Stop-CgFail 'stopped: you did not type yes; nothing was created' }
     }
@@ -212,7 +220,7 @@ try {
         if ($script:CgDryRun) { return $false }
         $rl = Invoke-ProjectGcloud @('compute', 'routes', 'list', "--filter=network~/$Network`$ AND destRange=0.0.0.0/0", '--format=value(name)')
         if ($rl.Code -ne 0) { Stop-CgFail "could not list routes: $($rl.Text)" }
-        -not ($rl.Text -split "`n" | Where-Object { $_ -match '\S' })
+        -not ($rl.Text -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -cmatch '^[a-z][a-z0-9-]{0,62}$' })
     } {
         $names = @()
         if (-not $script:CgDryRun) {
@@ -222,6 +230,24 @@ try {
             $names = @($rl.Text -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -cmatch '^[a-z][a-z0-9-]{0,62}$' })
         }
         foreach ($n in $names) { Must (Invoke-ProjectGcloud @('compute', 'routes', 'delete', $n.Trim()) -Paid) "route delete $n" }
+    }
+    # Enabling Compute Engine creates a "default" network with rules open to the whole internet
+    # (SSH, RDP, ICMP) and a route out. Nothing here uses it: delete it while no VM exists.
+    Invoke-Step '5x delete the default network and its open rules' {
+        if ($script:CgDryRun) { return $false }
+        (Invoke-ProjectGcloud @('compute', 'networks', 'describe', 'default', '--format=value(name)')).Code -ne 0
+    } {
+        $vms = Invoke-ProjectGcloud @('compute', 'instances', 'list', '--format=value(name)')
+        # "Listed 0 items." arrives on stderr inside Text: only instance-name lines count.
+        if ($vms.Code -ne 0 -or ($vms.Text -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -cmatch '^[a-z][a-z0-9-]{0,62}$' })) {
+            Stop-CgFail 'instances exist or could not be listed; not deleting the default network'
+        }
+        $rl = Invoke-ProjectGcloud @('compute', 'firewall-rules', 'list', '--filter=network~/default$', '--format=value(name)')
+        if ($rl.Code -ne 0) { Stop-CgFail "could not list default rules: $($rl.Text)" }
+        foreach ($r in @($rl.Text -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -cmatch '^[a-z][a-z0-9-]{0,62}$' })) {
+            Must (Invoke-ProjectGcloud @('compute', 'firewall-rules', 'delete', $r) -Paid) "delete rule $r"
+        }
+        Must (Invoke-ProjectGcloud @('compute', 'networks', 'delete', 'default') -Paid) 'delete default network'
     }
     Invoke-Step '5d deny all incoming traffic' { (Invoke-ProjectGcloud @('compute', 'firewall-rules', 'describe', 'cg-deny-all-ingress', '--format=value(name)')).Code -eq 0 } {
         Must (Invoke-ProjectGcloud @('compute', 'firewall-rules', 'create', 'cg-deny-all-ingress', "--network=$Network", '--direction=INGRESS',

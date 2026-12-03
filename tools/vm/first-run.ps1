@@ -184,7 +184,12 @@ try {
     if (-not $Rebuild -and (Test-Ok @('projects', 'describe', $Project, '--format=value(projectId)'))) {
         $found = Invoke-Owner @('compute', 'images', 'list', '--no-standard-images',
             "--filter=family=$Family AND labels.code=$code12 AND labels.index=$idx12", '--format=value(name)')
-        if ($found.Code -eq 0 -and $found.Text -match '\S') { $image = (($found.Text -split "`n") | Where-Object { $_ -match '\S' })[0].Trim() }
+        # gcloud writes notes such as "Listed 0 items." to stderr, which Invoke-CgNative merges into
+        # Text: only lines shaped like an image name count.
+        if ($found.Code -eq 0) {
+            $names = @(($found.Text -split "`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ -cmatch '^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$' })
+            if ($names.Count -gt 0) { $image = $names[0] }
+        }
     }
     if ($image) {
         Write-CgPass "reusing $image (same grader code and index)"
@@ -198,6 +203,41 @@ try {
             if ($r.Code -ne 0) { Stop-CgFail "manifest failed: $($r.Text)" }
             Write-Host "  $(($r.Text -split "`n")[-1])"
         }
+        Write-CgPass
+
+        # Cloud NAT needs one external address, and create-project.ps1 set the address quota to 0
+        # everywhere. Raise it to 1 in this region for the build only; step f lowers it to 0 again,
+        # also after a failure.
+        function Set-CgAddressQuota([string]$Value) {
+            $prefId = "cg-in-use-addresses-per-project-region-$Region"
+            $url = "https://cloudquotas.googleapis.com/v1/projects/$Project/locations/global/quotaPreferences/$prefId" +
+                   '?updateMask=quotaConfig.preferredValue&ignoreSafetyChecks=QUOTA_DECREASE_BELOW_USAGE' +
+                   '&ignoreSafetyChecks=QUOTA_DECREASE_PERCENTAGE_TOO_HIGH'
+            $body = @{ service = 'compute.googleapis.com'; quotaId = 'IN-USE-ADDRESSES-per-project-region';
+                       dimensions = @{ region = $Region }; quotaConfig = @{ preferredValue = $Value } } | ConvertTo-Json -Depth 4
+            if ($script:CgDryRun) { Write-Host "  (dry run) PATCH $prefId preferred $Value"; return $true }
+            $tok = Invoke-CgNative $script:CgGcloud @('auth', 'print-access-token', '--quiet')
+            if ($tok.Code -ne 0) { return $false }
+            $h = @{ Authorization = 'Bearer ' + ($tok.Text -split "`n")[-1].Trim(); 'x-goog-user-project' = $Project }
+            $tok = $null
+            try {
+                Invoke-RestMethod -Method Patch -Uri $url -Headers $h -ContentType 'application/json' -Body $body | Out-Null
+                foreach ($i in 1..30) {
+                    $p = Invoke-RestMethod -Uri ($url -replace '\?.*$', '') -Headers $h
+                    if ("$($p.quotaConfig.grantedValue)" -eq $Value -or ($Value -eq '0' -and -not "$($p.quotaConfig.grantedValue)")) { return $true }
+                    Start-Sleep -Seconds 10
+                }
+                return $false
+            } catch {
+                $d = "$_"; $resp = $_.Exception.Response
+                if ($resp) { try { $d = (New-Object IO.StreamReader($resp.GetResponseStream())).ReadToEnd() } catch { } }
+                Write-Host "  address quota change to $Value refused: $($d.Substring(0, [Math]::Min(400, $d.Length)))" -ForegroundColor Red
+                return $false
+            } finally { $h = $null }
+        }
+        Write-CgStep "address quota in $Region to 1 for the build NAT (back to 0 in step f)"
+        $made.addrquota = $true
+        if (-not (Set-CgAddressQuota '1')) { Stop-CgFail "Google did not grant 1 external address in $Region within 5 minutes" }
         Write-CgPass
 
         # First the network, so a refused NAT stops the run before the long upload.
@@ -372,6 +412,10 @@ try {
         if ($made.ContainsKey('network')) {
             [void](Invoke-Owner @('compute', 'networks', 'subnets', 'delete', $BuildSubnet, "--region=$Region") -Paid)
             [void](Invoke-Owner @('compute', 'networks', 'delete', $BuildNet) -Paid)
+        }
+        if ($made.ContainsKey('addrquota')) {
+            if (Set-CgAddressQuota '0') { Write-Host "  address quota in $Region back to 0" }
+            else { Write-Host "  address quota in $Region NOT confirmed back at 0: lower it by hand" -ForegroundColor Red; $failed = $true }
         }
         if ($made.ContainsKey('bucket')) { [void](Invoke-Owner @('storage', 'rm', '--recursive', "gs://$Bucket") -Paid) }
         if ($made.ContainsKey('sa')) { [void](Invoke-Owner @('iam', 'service-accounts', 'delete', $BuildSa) -Paid) }
