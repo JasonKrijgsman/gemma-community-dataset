@@ -1,5 +1,9 @@
 # Gemma 4 agent community dataset
 
+> **Archived on 4 December 2026.** This project closed for lack of interest: no contributions
+> arrived in its first day. Please do not upload anything for it. The code stays here, read-only,
+> for anyone who wants to reuse the packing, cleaning or grading tools (Apache 2.0).
+
 A shared dataset of everything participants built for the Kaggle competition "Google: The
 Gemma 4 Developer Agent Competition" (Google DeepMind, 2026): agent runs with full
 trajectories, the tasks people built, agent configurations, LoRA adapters, training rows,
