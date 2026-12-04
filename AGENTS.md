@@ -5,7 +5,7 @@
 Jason scrapped the project on 4 Dec 2026 after the forum post drew no contributions in its first
 day (0 comments, 1 page view on GitHub). Reversible steps taken: GitHub repo archived, Hugging Face
 dataset made private, billing unlinked from gemma-grader-jk-2026 (and gemma-l4), daily task left
-disabled, working data moved to A:rchive\gemma-community-dataset-20261204. Nothing was deleted.
+disabled, working data moved to A:/archive/gemma-community-dataset-20261204. Nothing was deleted.
 
 
 Context for any agent that maintains this repository.
